@@ -1,6 +1,5 @@
 /**
- * Cal-style palettes: light (white canvas) and dark (near-black canvas).
- * Profit/loss use accent greens and reds in both modes.
+ * Cal-style light; dark mode uses a deep navy palette (Crypto.com–adjacent blues).
  */
 
 export const lightTradingColors = {
@@ -25,24 +24,24 @@ export const lightTradingColors = {
 } as const;
 
 export const darkTradingColors = {
-  bg: '#0A0A0A',
-  surface: '#141414',
-  surface2: '#1C1C1C',
-  border: '#2E2E2E',
-  borderHairline: '#242424',
-  text: '#FAFAFA',
-  textSecondary: '#C4C4C4',
-  muted: '#9CA3AF',
-  mutedLight: '#6B7280',
-  inverseBg: '#F5F5F5',
-  inverseText: '#0A0A0A',
-  accent: '#FAFAFA',
-  accent2: '#E5E5E5',
-  positive: '#E5E5E5',
-  negative: '#9CA3AF',
-  warning: '#A3A3A3',
-  profit: '#4ade80',
-  loss: '#f87171',
+  bg: '#0B1426',
+  surface: '#121F33',
+  surface2: '#162238',
+  border: '#243352',
+  borderHairline: '#1A2740',
+  text: '#F4F6FB',
+  textSecondary: '#A7B4CC',
+  muted: '#8896B0',
+  mutedLight: '#6B7A95',
+  inverseBg: '#E8EEF9',
+  inverseText: '#0B1426',
+  accent: '#1E88FF',
+  accent2: '#64B5FF',
+  positive: '#90CAF9',
+  negative: '#90A4AE',
+  warning: '#B0BEC5',
+  profit: '#26D0A8',
+  loss: '#FF6B7A',
 } as const;
 
 export type TradingPalette = {
