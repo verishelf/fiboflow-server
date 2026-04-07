@@ -32,6 +32,10 @@ yarn-error.*
 
 # local env files
 .env*.local
+server/.env
+server/.venv
+server/data/penny_watchlist.json
+.env
 
 # typescript
 *.tsbuildinfo
