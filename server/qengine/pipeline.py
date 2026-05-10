@@ -7,6 +7,7 @@ from typing import Any
 
 from config import Settings
 
+from qengine.bandit import apply_bandit_priority
 from qengine.strategies.execution import (
     apply_no_trade_gate,
     maybe_explore_rank,
@@ -23,10 +24,16 @@ def finalize_scan_rows(
     if not getattr(settings, "qengine_enabled", True) or not rows:
         return rows
     r = rng or random.Random()
-    explored = maybe_explore_rank(rows, settings, r)
+    explored = False
+    if not bool(getattr(settings, "bandit_enabled", True)):
+        # Legacy epsilon-greedy still available when the bandit is disabled.
+        explored = maybe_explore_rank(rows, settings, r)
     for row in rows:
         apply_no_trade_gate(row, settings)
     if not explored:
         # BUYs first, ordered by profit proxy (execution × ML edge × rank); then HOLD/SELL.
+        sort_rows_for_ai_profit(rows)
+        # Bandit perturbs the BUY priority via per-(regime, strategy) Thompson samples.
+        apply_bandit_priority(rows, settings)
         sort_rows_for_ai_profit(rows)
     return rows

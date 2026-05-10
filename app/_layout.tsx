@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import { useMemo } from 'react';
 import 'react-native-reanimated';
 
+import { ToastProvider } from '@/lib/toast-context';
 import { TradingThemeProvider, useTradingTheme } from '@/lib/theme-context';
 
 function RootLayoutNav() {
@@ -15,7 +16,7 @@ function RootLayoutNav() {
       ...base,
       colors: {
         ...base.colors,
-        primary: colors.text,
+        primary: isDark ? colors.accent : colors.text,
         background: colors.bg,
         card: colors.surface,
         text: colors.text,
@@ -50,7 +51,7 @@ function RootLayoutNav() {
           name="modal"
           options={{
             presentation: 'modal',
-            title: 'Modal',
+            title: 'About',
             headerStyle: { backgroundColor: colors.surface },
             headerTintColor: colors.text,
             headerShadowVisible: false,
@@ -70,7 +71,9 @@ export const unstable_settings = {
 export default function RootLayout() {
   return (
     <TradingThemeProvider>
-      <RootLayoutNav />
+      <ToastProvider>
+        <RootLayoutNav />
+      </ToastProvider>
     </TradingThemeProvider>
   );
 }

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  macOS LaunchAgent: run scripts/backfill_ml_labels.sh once per day at 03:30 local
+  time. Installation:
+    1. Edit the WorkingDirectory + ProgramArguments paths to match your checkout.
+    2. cp this file to ~/Library/LaunchAgents/com.fiboflow.ml.backfill.plist
+    3. launchctl load ~/Library/LaunchAgents/com.fiboflow.ml.backfill.plist
+  Logs land in /tmp/fiboflow-ml-backfill.log so you can verify each cycle.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.fiboflow.ml.backfill</string>
+  <key>WorkingDirectory</key>
+  <string>/Users/apple/Desktop/Apps/fiboflow/server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/apple/Desktop/Apps/fiboflow/server/scripts/backfill_ml_labels.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>ML_BACKFILL_DAYS</key>
+    <string>120</string>
+    <key>ML_BACKFILL_INCLUDE_WATCHLIST</key>
+    <string>1</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/tmp/fiboflow-ml-backfill.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/fiboflow-ml-backfill.log</string>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>

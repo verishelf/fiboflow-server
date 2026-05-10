@@ -20,6 +20,32 @@ def _clamp(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(x)))
 
 
+# When the equity curve is under pressure we tighten the *upper* bound on
+# risk_multiplier so the learning loop can never tell the trader to size up
+# during a drawdown. The lower bound stays at 0.7 — defensive nudges are still
+# allowed. These mirror the labels emitted by `_collect_equity_curve_features`.
+RISK_MULT_LOWER_BOUND = 0.7
+RISK_MULT_UPPER_DEFAULT = 1.3
+RISK_MULT_UPPER_BY_HINT: dict[str, float] = {
+    "equity_curve_under_pressure": 0.95,
+    "equity_soft_drift_lower": 1.05,
+}
+
+
+def _composite_hint_from_market_conditions(mc: dict[str, Any] | None) -> str:
+    if not isinstance(mc, dict):
+        return ""
+    cpm = mc.get("computed_portfolio_metrics")
+    if not isinstance(cpm, dict):
+        return ""
+    return str(cpm.get("composite_hint") or "").strip()
+
+
+def _risk_multiplier_upper_bound(mc: dict[str, Any] | None) -> float:
+    hint = _composite_hint_from_market_conditions(mc)
+    return RISK_MULT_UPPER_BY_HINT.get(hint, RISK_MULT_UPPER_DEFAULT)
+
+
 def suggestion_to_runtime(row: dict[str, Any] | None) -> dict[str, Any]:
     """Normalize a DB suggestion row (or raw model JSON) into values consumed by scanner / sizing."""
     if not row:
@@ -90,7 +116,10 @@ def suggestion_to_runtime(row: dict[str, Any] | None) -> dict[str, Any]:
         risk_m = float(rp.get("risk_multiplier", 1.0))
     except (TypeError, ValueError):
         risk_m = 1.0
-    risk_m = _clamp(risk_m, 0.7, 1.3)
+    # Tighten the upper bound when the equity curve is bleeding so the LLM
+    # can't propose a size-up while we're recovering from drawdown.
+    risk_m_upper = _risk_multiplier_upper_bound(mc)
+    risk_m = _clamp(risk_m, RISK_MULT_LOWER_BOUND, risk_m_upper)
 
     max_trades_out: int | None = None
     raw_mtd = sa.get("max_trades_per_day")
@@ -312,17 +341,90 @@ def _apply_portfolio_response_extras(
     except (TypeError, ValueError):
         r_adj = 0.0
     if r_adj:
-        _merge_portfolio_risk_adjustment(rp_pos, r_adj)
+        _merge_portfolio_risk_adjustment(rp_pos, r_adj, mc=mc)
 
 
-def _merge_portfolio_risk_adjustment(rp: dict[str, Any], delta: float) -> None:
+def _merge_portfolio_risk_adjustment(
+    rp: dict[str, Any],
+    delta: float,
+    *,
+    mc: dict[str, Any] | None = None,
+) -> None:
     if not delta:
         return
     try:
         cur = float(rp.get("risk_multiplier", 1.0)) + float(delta)
     except (TypeError, ValueError):
         cur = 1.0 + float(delta)
-    rp["risk_multiplier"] = _clamp(cur, 0.7, 1.3)
+    upper = _risk_multiplier_upper_bound(mc)
+    rp["risk_multiplier"] = _clamp(cur, RISK_MULT_LOWER_BOUND, upper)
+
+
+def _labeled_pnl_outcomes(trades: list[dict[str, Any]]) -> int:
+    """Count trades with resolved win/loss from stored pnl (excludes None and flat)."""
+    n = 0
+    for t in trades:
+        pnl_raw = t.get("pnl")
+        try:
+            pnl = float(pnl_raw) if pnl_raw is not None else None
+        except (TypeError, ValueError):
+            pnl = None
+        if pnl is not None and pnl != 0:
+            n += 1
+    return n
+
+
+def qengine_learning_snapshot(settings: Settings, trades: list[dict[str, Any]]) -> dict[str, Any]:
+    """Config + executed-trade confidence stats so the LLM aligns with scanner gates."""
+    out: dict[str, Any] = {
+        "qengine_enabled": bool(getattr(settings, "qengine_enabled", True)),
+        "min_execution_confidence_threshold": float(getattr(settings, "qengine_min_execution_confidence", 0.7)),
+        "epsilon_greedy": float(getattr(settings, "qengine_epsilon_greedy", 0.2)),
+        "move_model_enabled": bool(getattr(settings, "qengine_move_model_enabled", True)),
+        "note": (
+            "Scanner rows below min_execution_confidence get qengine_no_trade; that feed is not persisted. "
+            "Use thresholds with aggregate strategy performance, not as literal fill prices."
+        ),
+    }
+    confs: list[float] = []
+    for t in trades:
+        c = t.get("confidence")
+        if c is None:
+            continue
+        try:
+            confs.append(float(c))
+        except (TypeError, ValueError):
+            continue
+    if confs:
+        s = sum(confs)
+        n = len(confs)
+        out["reported_confidence_on_fills"] = {
+            "n": n,
+            "avg": round(s / n, 2),
+            "min": round(min(confs), 2),
+            "max": round(max(confs), 2),
+        }
+    return out
+
+
+def _learning_payload_has_signal(parsed: dict[str, Any]) -> bool:
+    """Reject empty JSON objects so we never persist no-op rows."""
+    swr = parsed.get("strategy_win_rates")
+    if isinstance(swr, dict) and swr:
+        return True
+    sa = parsed.get("scoring_adjustments")
+    if isinstance(sa, dict) and sa:
+        return True
+    mc = parsed.get("market_conditions") or parsed.get("best_market_conditions")
+    if isinstance(mc, dict) and (str(mc.get("summary") or "").strip() or mc.get("favored_regimes")):
+        return True
+    rp = parsed.get("recommended_position_size")
+    if isinstance(rp, dict) and rp:
+        return True
+    pr = parsed.get("portfolio_response")
+    if isinstance(pr, dict) and pr:
+        return True
+    return False
 
 
 def _trade_slices(rows: list[dict[str, Any]], max_rows: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -449,8 +551,16 @@ def ai_learning_cycle(
 
     limit = max(20, min(500, int(getattr(settings, "ai_learning_trade_limit", 120))))
     trades = fetch_trades(settings, user_id, strategy=None, paper_or_live=None, limit=limit)
+    min_tr = max(1, int(getattr(settings, "ai_learning_min_trades", 24)))
+    min_lbl = max(0, int(getattr(settings, "ai_learning_min_labeled", 8)))
+    if len(trades) < min_tr:
+        return None
+    if _labeled_pnl_outcomes(trades) < min_lbl:
+        return None
+
     sample, aggregates = _trade_slices(trades, max_rows=min(80, limit))
     portfolio_ctx = fetch_portfolio_learning_context(brokers, paper_or_live)
+    qengine_ctx = qengine_learning_snapshot(settings, trades)
 
     system = (
         "You analyze systematic trading logs AND portfolio equity-curve summaries for a multi-strategy bot "
@@ -490,19 +600,23 @@ def ai_learning_cycle(
         "favored_regimes optional string[] appended to market_conditions; "
         "risk_multiplier_adjustment (-0.2 to 0.2) ADDED to recommended_position_size.risk_multiplier after clamping. "
         "If data is sparse, keep deltas small and risk_multiplier near 1."
+        "\nYou receive qengine_runtime: scanner/threshold context plus confidence stats on executed trades; "
+        "tie recommendations to those gates (do not invent no-trade counts)."
     )
     user_msg = json.dumps(
         {
             "trade_count_available": len(trades),
+            "labeled_pnl_outcomes": _labeled_pnl_outcomes(trades),
             "recent_trades_sample": sample,
             "aggregate_by_strategy": aggregates,
             "portfolio_equity_curve_summary": portfolio_ctx,
+            "qengine_runtime": qengine_ctx,
         },
         default=str,
     )
 
     parsed = _call_openai(settings, system, user_msg)
-    if not parsed:
+    if not parsed or not _learning_payload_has_signal(parsed):
         return None
 
     swr = parsed.get("strategy_win_rates")
@@ -518,6 +632,11 @@ def ai_learning_cycle(
     mc = parsed.get("best_market_conditions") or parsed.get("market_conditions")
     if not isinstance(mc, dict):
         mc = {}
+    # Inject computed equity-curve context up front so downstream clamping
+    # (notably risk_multiplier upper bound) can react to drawdown signals
+    # before any LLM-suggested risk_multiplier_adjustment is applied.
+    if portfolio_ctx:
+        mc["computed_portfolio_metrics"] = portfolio_ctx
 
     pr_raw = parsed.get("portfolio_response")
     pr = pr_raw if isinstance(pr_raw, dict) else {}
@@ -525,8 +644,6 @@ def ai_learning_cycle(
         _apply_portfolio_response_extras(sa, rp, mc, pr)
 
     mc_out = dict(mc)
-    if portfolio_ctx:
-        mc_out["computed_portfolio_metrics"] = portfolio_ctx
     if pr:
         mc_out["ai_portfolio_response"] = pr
 

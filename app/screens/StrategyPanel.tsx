@@ -1,9 +1,22 @@
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import Slider from '@react-native-community/slider';
 import React, { useCallback, useMemo, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { API_SHORT_HINT } from '@/components/api/connectionCopy';
+import { ApiErrorPanel } from '@/components/api/ApiErrorPanel';
+import { ApiLoadingLayout } from '@/components/api/ApiLoadingLayout';
+import { EquitySparkline } from '@/components/trading/EquitySparkline';
 import { StrategyToggle } from '@/components/trading/StrategyToggle';
 import {
   formatApiError,
@@ -12,8 +25,9 @@ import {
   getStrategyEngineEvaluate,
   patchSettings,
   postStrategyEngineBacktest,
+  type StrategyEngineBacktestResult,
 } from '@/lib/api';
-import { useFocusRefresh, useRefreshOnAppActive } from '@/lib/sync-hooks';
+import { useFocusRefresh, useRefreshOnAppActive, useStaleRequestGuard } from '@/lib/sync-hooks';
 import { useTabScreenBottomPadding } from '@/lib/tab-safe-area';
 import { useTradingTheme } from '@/lib/theme-context';
 import { TradingRadii, type TradingPalette } from '@/lib/trading-theme';
@@ -92,31 +106,63 @@ export default function StrategyPanelScreen() {
 
   const [settings, setSettings] = useState<AppSettingsResponse | null>(null);
   const [evalResult, setEvalResult] = useState<StrategyEngineEvaluateResponse | null>(null);
+  /** True until first fetch attempt finishes (or retry). */
+  const [connecting, setConnecting] = useState(true);
   /** Local overlay so controlled switches don’t snap back while PATCH is in flight. */
   const [enginePending, setEnginePending] = useState<StrategyEngineConfig | null>(null);
   const [strategiesPending, setStrategiesPending] = useState<StrategyToggles | null>(null);
   const [backtestSym, setBacktestSym] = useState('AAPL');
-  const [backtestResult, setBacktestResult] = useState<string | null>(null);
+  const [backtestResult, setBacktestResult] = useState<StrategyEngineBacktestResult | null>(null);
+  const [backtestRunning, setBacktestRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { width: winWidth } = useWindowDimensions();
 
   const engine = enginePending ?? engineFromSettings(settings);
   const coreStrategies = strategiesPending ?? coreStrategiesFromSettings(settings);
+  const staleGuard = useStaleRequestGuard();
 
   const refresh = useCallback(async () => {
+    const isCurrent = staleGuard();
     setEnginePending(null);
     setStrategiesPending(null);
     setError(null);
     try {
-      const s = await getSettings();
+      /**
+       * `getStrategyEngineEvaluate` previously waited for `getSettings` so it could read
+       * `default_symbol`. Most cycles use the same symbol, so we kick off both in parallel
+       * with the cached/last symbol and only redo the evaluate if settings actually changed
+       * the symbol.
+       */
+      const lastSym = settings?.default_symbol?.trim() || 'AAPL';
+      const [s, ev] = await Promise.all([
+        getSettings(),
+        getStrategyEngineEvaluate(lastSym).catch(() => null),
+      ]);
+      if (!isCurrent()) return;
       setSettings(s);
-      const sym = s.default_symbol?.trim() || 'AAPL';
-      const ev = await getStrategyEngineEvaluate(sym).catch(() => null);
-      setEvalResult(ev);
+      const settledSym = s.default_symbol?.trim() || 'AAPL';
+      if (settledSym !== lastSym) {
+        const evRetry = await getStrategyEngineEvaluate(settledSym).catch(() => null);
+        if (!isCurrent()) return;
+        setEvalResult(evRetry);
+      } else {
+        if (!isCurrent()) return;
+        setEvalResult(ev);
+      }
     } catch (e) {
+      if (!isCurrent()) return;
       setSettings(null);
       setError(formatApiError(e));
+    } finally {
+      if (!isCurrent()) return;
+      setConnecting(false);
     }
-  }, []);
+  }, [settings?.default_symbol, staleGuard]);
+
+  const retryFetch = useCallback(() => {
+    setConnecting(true);
+    void refresh();
+  }, [refresh]);
 
   useFocusRefresh(refresh);
   useRefreshOnAppActive(refresh);
@@ -162,31 +208,42 @@ export default function StrategyPanelScreen() {
   const runBacktest = async () => {
     setBacktestResult(null);
     setError(null);
+    setBacktestRunning(true);
     try {
       const r = await postStrategyEngineBacktest({
         symbol: backtestSym.trim() || 'AAPL',
         lookback_days: 14,
       });
-      if (r.error) {
-        setBacktestResult(`No data: ${r.error}`);
-      } else {
-        setBacktestResult(
-          `Trades ${r.trades ?? 0} · Win rate ${r.win_rate != null ? (r.win_rate * 100).toFixed(1) : '—'}% · PnL proxy ${r.pnl_proxy ?? '—'}`,
-        );
-      }
+      setBacktestResult(r);
     } catch (e) {
       setError(formatApiError(e));
+    } finally {
+      setBacktestRunning(false);
     }
   };
 
+  if (connecting) {
+    return (
+      <ApiLoadingLayout
+        title="Strategies"
+        message="Connecting to server…"
+        paddingBottom={scrollBottomPad}
+        edges={['top']}
+      />
+    );
+  }
+
   if (!settings) {
     return (
-      <SafeAreaView style={styles.safe}>
-        <Text style={styles.title}>Strategies</Text>
-        <Text style={styles.sub}>
-          {error ?? `Cannot reach API at ${getApiBaseUrl()}`}
-        </Text>
-      </SafeAreaView>
+      <ApiErrorPanel
+        contextTitle="Strategies"
+        userMessage={API_SHORT_HINT}
+        technicalDetail={error ?? undefined}
+        onRetry={retryFetch}
+        apiBaseUrl={getApiBaseUrl()}
+        paddingBottom={scrollBottomPad}
+        edges={['top']}
+      />
     );
   }
 
@@ -342,6 +399,80 @@ export default function StrategyPanelScreen() {
                 Suggested qty (risk-sized): {evalResult.risk.suggested_qty.toFixed(4)}
               </Text>
             ) : null}
+            {evalResult.brain ? (
+              <View style={styles.brainChipRow}>
+                {evalResult.brain.regime ? (
+                  <View style={styles.brainChip}>
+                    <Text style={styles.brainChipLabel}>Regime</Text>
+                    <Text style={styles.brainChipValue}>{evalResult.brain.regime}</Text>
+                  </View>
+                ) : null}
+                {evalResult.brain.mtf_ok != null ? (
+                  <View
+                    style={[
+                      styles.brainChip,
+                      evalResult.brain.mtf_ok ? styles.brainChipOk : styles.brainChipBlock,
+                    ]}>
+                    <Text style={styles.brainChipLabel}>MTF</Text>
+                    <Text style={styles.brainChipValue}>
+                      {evalResult.brain.mtf_ok ? 'bullish' : 'blocked'}
+                    </Text>
+                  </View>
+                ) : null}
+                {evalResult.brain.hybrid_probability != null ? (
+                  <View style={styles.brainChip}>
+                    <Text style={styles.brainChipLabel}>Hybrid p</Text>
+                    <Text style={styles.brainChipValue}>
+                      {(evalResult.brain.hybrid_probability * 100).toFixed(0)}%
+                    </Text>
+                  </View>
+                ) : null}
+                {evalResult.brain.ml_prob_up != null ? (
+                  <View
+                    style={[
+                      styles.brainChip,
+                      evalResult.brain.ml_prob_up >= 0.55
+                        ? styles.brainChipOk
+                        : evalResult.brain.ml_prob_up <= 0.45
+                          ? styles.brainChipBlock
+                          : null,
+                    ]}>
+                    <Text style={styles.brainChipLabel}>ML up</Text>
+                    <Text style={styles.brainChipValue}>
+                      {(evalResult.brain.ml_prob_up * 100).toFixed(0)}%
+                    </Text>
+                  </View>
+                ) : null}
+                {evalResult.brain.downgraded_to_hold ? (
+                  <View style={[styles.brainChip, styles.brainChipBlock]}>
+                    <Text style={styles.brainChipLabel}>Gated</Text>
+                    <Text style={styles.brainChipValue}>
+                      {evalResult.brain.downgraded_to_hold}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+            {evalResult.components && evalResult.components.length > 0 ? (
+              <View style={styles.componentsBlock}>
+                <Text style={styles.componentsHeader}>Component signals</Text>
+                {evalResult.components.map((c) => (
+                  <View key={c.strategy_id} style={styles.componentRow}>
+                    <Text style={styles.componentName}>
+                      {STRATEGY_LABELS[c.strategy_id] ?? c.strategy_id}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.componentSignal,
+                        c.signal === 'BUY' && styles.componentSignalBuy,
+                        c.signal === 'SELL' && styles.componentSignalSell,
+                      ]}>
+                      {c.signal} · {c.confidence?.toFixed(0) ?? '—'}%
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
           </View>
         ) : (
           <Text style={styles.hint}>No evaluation yet.</Text>
@@ -357,19 +488,70 @@ export default function StrategyPanelScreen() {
             placeholder="Symbol"
             placeholderTextColor={colors.muted}
           />
-          <Pressable style={styles.runBtn} onPress={() => void runBacktest()}>
-            <Text style={styles.runBtnText}>Run</Text>
+          <Pressable
+            style={[styles.runBtn, backtestRunning && styles.runBtnBusy]}
+            disabled={backtestRunning}
+            onPress={() => void runBacktest()}>
+            <Text style={styles.runBtnText}>{backtestRunning ? 'Running…' : 'Run'}</Text>
           </Pressable>
         </View>
-        {backtestResult ? <Text style={styles.backtestOut}>{backtestResult}</Text> : null}
+        {backtestResult ? <BacktestResultBlock result={backtestResult} chartWidth={winWidth - 32} styles={styles} /> : null}
       </ScrollView>
     </SafeAreaView>
+  );
+}
+
+interface BacktestResultBlockProps {
+  result: StrategyEngineBacktestResult;
+  chartWidth: number;
+  styles: ReturnType<typeof createStyles>;
+}
+
+function BacktestResultBlock({ result, chartWidth, styles }: BacktestResultBlockProps) {
+  const equityValues = useMemo(
+    () =>
+      result.error ? [] : (result.equity_curve ?? []).map((p) => p.cum_pnl_pct * 100),
+    [result.error, result.equity_curve],
+  );
+  if (result.error) {
+    return <Text style={styles.backtestOut}>No data: {result.error}</Text>;
+  }
+  const wrPct = result.win_rate != null ? (result.win_rate * 100).toFixed(1) : '—';
+  const pnl = result.pnl_pct_sum != null ? (result.pnl_pct_sum * 100).toFixed(2) : (result.pnl_proxy?.toString() ?? '—');
+  const dd = result.max_drawdown_pct != null ? (result.max_drawdown_pct * 100).toFixed(2) : '—';
+  return (
+    <View style={styles.backtestCard}>
+      <Text style={styles.backtestOut}>
+        Trades {result.trades ?? 0} · Win rate {wrPct}% · Net PnL {pnl}% · Max DD {dd}%
+      </Text>
+      {equityValues.length >= 2 ? (
+        <View style={styles.equityBlock}>
+          <Text style={styles.equityCaption}>Cumulative net PnL %</Text>
+          <EquitySparkline values={equityValues} width={Math.max(120, chartWidth - 28)} height={70} />
+        </View>
+      ) : null}
+    </View>
   );
 }
 
 function createStyles(c: TradingPalette) {
   return StyleSheet.create({
     safe: { flex: 1, backgroundColor: c.bg },
+    splashWrap: { flex: 1, paddingHorizontal: 16, paddingTop: 8 },
+    splashCenter: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingVertical: 32 },
+    splashCaption: { marginTop: 16, textAlign: 'center' },
+    retryBtn: {
+      alignSelf: 'flex-start',
+      marginTop: 16,
+      paddingVertical: 12,
+      paddingHorizontal: 18,
+      borderRadius: TradingRadii.input,
+      backgroundColor: c.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+    },
+    retryBtnPressed: { opacity: 0.75 },
+    retryBtnText: { color: c.text, fontSize: 16, fontWeight: '600' },
     scroll: { padding: 16, paddingBottom: 16 },
     title: { fontSize: 22, fontWeight: '700', color: c.text },
     sub: { marginTop: 8, color: c.muted, fontSize: 14, lineHeight: 20 },
@@ -448,7 +630,63 @@ function createStyles(c: TradingPalette) {
       borderRadius: TradingRadii.input,
       backgroundColor: c.inverseBg,
     },
+    runBtnBusy: { opacity: 0.6 },
     runBtnText: { color: c.bg, fontWeight: '700' },
     backtestOut: { marginTop: 8, color: c.textSecondary, fontSize: 14 },
+    backtestCard: {
+      marginTop: 8,
+      padding: 12,
+      borderRadius: TradingRadii.card,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      backgroundColor: c.surface,
+    },
+    equityBlock: { marginTop: 10 },
+    equityCaption: { color: c.muted, fontSize: 12, marginBottom: 4 },
+    brainChipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
+    brainChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      borderRadius: TradingRadii.pill,
+      backgroundColor: c.surface2,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+    },
+    brainChipOk: { borderColor: c.profit, backgroundColor: c.surface },
+    brainChipBlock: { borderColor: c.loss, backgroundColor: c.surface },
+    brainChipLabel: { color: c.muted, fontSize: 11, fontWeight: '600' },
+    brainChipValue: {
+      color: c.text,
+      fontSize: 12,
+      fontWeight: '700',
+      fontVariant: ['tabular-nums'],
+    },
+    componentsBlock: { marginTop: 12, gap: 4 },
+    componentsHeader: {
+      color: c.muted,
+      fontSize: 11,
+      fontWeight: '700',
+      textTransform: 'uppercase',
+      letterSpacing: 0.5,
+      marginBottom: 4,
+    },
+    componentRow: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      paddingVertical: 4,
+    },
+    componentName: { color: c.text, fontSize: 13, fontWeight: '500' },
+    componentSignal: {
+      color: c.textSecondary,
+      fontSize: 12,
+      fontWeight: '700',
+      fontVariant: ['tabular-nums'],
+    },
+    componentSignalBuy: { color: c.profit },
+    componentSignalSell: { color: c.loss },
   });
 }

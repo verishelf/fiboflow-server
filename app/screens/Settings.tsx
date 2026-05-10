@@ -1,6 +1,7 @@
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+    ActivityIndicator,
     Alert,
     Modal,
     Pressable,
@@ -8,25 +9,32 @@ import {
     StyleSheet,
     Switch,
     Text,
+    TextInput,
     View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { API_SHORT_HINT } from '@/components/api/connectionCopy';
+import { ApiErrorPanel } from '@/components/api/ApiErrorPanel';
+import { ApiLoadingLayout } from '@/components/api/ApiLoadingLayout';
 import { LiveToggle } from '@/components/trading/LiveToggle';
 import { RiskSlider } from '@/components/trading/RiskSlider';
 import { aiLearningLastRunLines } from '@/lib/ai-learning-format';
+import { TRADING_STYLE_DISCLAIMER } from '@/lib/dayTradingPresets';
 import {
     formatApiError,
     getAiAssets,
     getApiBaseUrl,
     getSettings,
+    invalidateCache,
     patchSettings,
     postSelectedAssets,
     setAutoTrade,
     setLiveMode,
 } from '@/lib/api';
-import { useFocusRefresh, useRefreshOnAppActive } from '@/lib/sync-hooks';
+import { useFocusRefresh, useRefreshOnAppActive, useStaleRequestGuard } from '@/lib/sync-hooks';
 import { useTabScreenBottomPadding } from '@/lib/tab-safe-area';
+import { useToast } from '@/lib/toast-context';
 import { useTradingTheme } from '@/lib/theme-context';
 import { TradingRadii, type TradingPalette } from '@/lib/trading-theme';
 import type { AiAssetsResponse, AppSettingsResponse } from '@/lib/types';
@@ -50,6 +58,7 @@ function topScannerSymbols(resp: AiAssetsResponse | null | undefined): string[] 
 
 export default function SettingsScreen() {
   const { colors, isDark, setDarkMode } = useTradingTheme();
+  const showSaved = useToast();
   const styles = useMemo(() => createSettingsStyles(colors), [colors]);
   const switchTrack = useMemo(
     () => ({ false: colors.border, true: colors.inverseBg }) as const,
@@ -58,36 +67,84 @@ export default function SettingsScreen() {
 
   const [data, setData] = useState<AppSettingsResponse | null>(null);
   const [aiAssets, setAiAssets] = useState<AiAssetsResponse | null>(null);
+  /** True until the in-flight request finishes (first open or explicit retry). */
+  const [connecting, setConnecting] = useState(true);
   const [symbolPickerOpen, setSymbolPickerOpen] = useState(false);
   const [lastRunOpen, setLastRunOpen] = useState(false);
   const [pennyBusy, setPennyBusy] = useState(false);
+  const [paperKeyId, setPaperKeyId] = useState('');
+  const [paperSecret, setPaperSecret] = useState('');
+  const [liveKeyId, setLiveKeyId] = useState('');
+  const [liveSecret, setLiveSecret] = useState('');
+  const [paperKeyBusy, setPaperKeyBusy] = useState(false);
+  const [liveKeyBusy, setLiveKeyBusy] = useState(false);
+  const [alpacaKeysExpanded, setAlpacaKeysExpanded] = useState(false);
+  const [paperKeysExpanded, setPaperKeysExpanded] = useState(false);
+  const [liveKeysExpanded, setLiveKeysExpanded] = useState(false);
 
   const topSymbols = useMemo(() => topScannerSymbols(aiAssets), [aiAssets]);
   const scrollBottomPad = useTabScreenBottomPadding();
+  const staleGuard = useStaleRequestGuard();
 
   const refresh = useCallback(async () => {
+    const isCurrent = staleGuard();
     try {
+      // Avoid a TTL cache hit on /settings while ai-assets is still loading — stale settings
+      // could overwrite state after PATCH (e.g. day_trading toggle).
+      invalidateCache('/settings');
       const [s, assets] = await Promise.all([
         getSettings(),
         getAiAssets().catch(() => null),
       ]);
+      if (!isCurrent()) return;
       setData(s);
       setAiAssets(assets);
     } catch {
+      if (!isCurrent()) return;
       setData(null);
       setAiAssets(null);
+    } finally {
+      if (!isCurrent()) return;
+      setConnecting(false);
     }
-  }, []);
+  }, [staleGuard]);
+
+  const retryFetch = useCallback(() => {
+    setConnecting(true);
+    void refresh();
+  }, [refresh]);
 
   useFocusRefresh(refresh);
   useRefreshOnAppActive(refresh);
 
+  useEffect(() => {
+    if (!alpacaKeysExpanded) {
+      setPaperKeysExpanded(false);
+      setLiveKeysExpanded(false);
+    }
+  }, [alpacaKeysExpanded]);
+
+  if (connecting) {
+    return (
+      <ApiLoadingLayout
+        title="Settings"
+        message="Connecting to server…"
+        paddingBottom={scrollBottomPad}
+        edges={['top']}
+      />
+    );
+  }
+
   if (!data) {
     return (
-      <SafeAreaView style={styles.safe}>
-        <Text style={styles.title}>Settings</Text>
-        <Text style={styles.sub}>Cannot reach API at {getApiBaseUrl()}</Text>
-      </SafeAreaView>
+      <ApiErrorPanel
+        contextTitle="Settings"
+        userMessage={API_SHORT_HINT}
+        onRetry={retryFetch}
+        apiBaseUrl={getApiBaseUrl()}
+        paddingBottom={scrollBottomPad}
+        edges={['top']}
+      />
     );
   }
 
@@ -99,6 +156,318 @@ export default function SettingsScreen() {
         contentContainerStyle={styles.content}>
         <Text style={styles.title}>Settings</Text>
         <Text style={styles.api}>{getApiBaseUrl()}</Text>
+
+        <View style={styles.card}>
+          <Pressable
+            style={({ pressed }) => [styles.alpacaMainHeader, pressed && styles.alpacaMainHeaderPressed]}
+            onPress={() => setAlpacaKeysExpanded((o) => !o)}
+            accessibilityRole="button"
+            accessibilityState={{ expanded: alpacaKeysExpanded }}
+            accessibilityLabel="Alpaca API keys, expand or collapse">
+            <View style={styles.alpacaMainHeaderText}>
+              <Text style={styles.cardTitle}>Alpaca API keys</Text>
+              <Text style={styles.alpacaMainSummary} numberOfLines={1}>
+                {data.paper_keys_configured === true ? 'Paper ready' : 'Paper needed'}
+                {' · '}
+                {data.live_eligible ? 'Live ready' : 'Live needed'}
+              </Text>
+            </View>
+            <MaterialIcons
+              name={alpacaKeysExpanded ? 'expand-less' : 'expand-more'}
+              size={26}
+              color={colors.textSecondary}
+            />
+          </Pressable>
+
+          {alpacaKeysExpanded ? (
+            <View style={styles.alpacaExpanded}>
+              <Text style={styles.hint}>
+                Stored on your Fiboflow server (Supabase when migrated). Secrets are not shown again after
+                save. You can also use ALPACA_* in server/.env.
+              </Text>
+
+              <View style={styles.keysSubsection}>
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.keysSubHeader,
+                    pressed && styles.keysSubHeaderPressed,
+                  ]}
+                  onPress={() => setPaperKeysExpanded((o) => !o)}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: paperKeysExpanded }}
+                  accessibilityLabel="Paper trading keys">
+                  <View style={styles.keysSubHeaderText}>
+                    <Text style={styles.keysSubTitle}>Paper</Text>
+                    <Text
+                      style={[
+                        styles.keysSubBadge,
+                        data.paper_keys_configured === true ? styles.keyStatusOk : styles.keyStatusWarn,
+                      ]}>
+                      {data.paper_keys_configured === true ? 'Connected' : 'Not set'}
+                    </Text>
+                  </View>
+                  <MaterialIcons
+                    name={paperKeysExpanded ? 'expand-less' : 'expand-more'}
+                    size={22}
+                    color={colors.muted}
+                  />
+                </Pressable>
+                {paperKeysExpanded ? (
+                  <View style={styles.keysSubBody}>
+                    <Text style={styles.fieldLabel}>Key ID</Text>
+                    <View style={styles.secretInputWrap}>
+                      <TextInput
+                        style={styles.secretInput}
+                        value={paperKeyId}
+                        onChangeText={setPaperKeyId}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        editable={!paperKeyBusy}
+                        placeholder="PK…"
+                        placeholderTextColor={colors.mutedLight}
+                      />
+                    </View>
+                    <Text style={styles.fieldLabel}>Secret</Text>
+                    <View style={styles.secretInputWrap}>
+                      <TextInput
+                        style={styles.secretInput}
+                        value={paperSecret}
+                        onChangeText={setPaperSecret}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        editable={!paperKeyBusy}
+                        secureTextEntry
+                        placeholder="••••••••"
+                        placeholderTextColor={colors.mutedLight}
+                      />
+                    </View>
+                    <Pressable
+                      disabled={paperKeyBusy}
+                      onPress={() => {
+                        const k = paperKeyId.trim();
+                        const s = paperSecret.trim();
+                        if (!k && !s) {
+                          Alert.alert(
+                            'Clear paper keys?',
+                            'Remove paper credentials from the server. Env vars still apply on restart unless overridden in the database.',
+                            [
+                              { text: 'Cancel', style: 'cancel' },
+                              {
+                                text: 'Clear',
+                                style: 'destructive',
+                                onPress: () => {
+                                  void (async () => {
+                                    setPaperKeyBusy(true);
+                                    try {
+                                      const next = await patchSettings({
+                                        alpaca_paper_key: '',
+                                        alpaca_paper_secret: '',
+                                      });
+                                      setData(next);
+                                      setPaperKeyId('');
+                                      setPaperSecret('');
+                                      invalidateCache('/account');
+                                      invalidateCache('/positions');
+                                      invalidateCache('/portfolio/history');
+                                      showSaved('Paper keys cleared');
+                                    } catch (e) {
+                                      Alert.alert('Paper keys', formatApiError(e));
+                                    } finally {
+                                      setPaperKeyBusy(false);
+                                    }
+                                  })();
+                                },
+                              },
+                            ],
+                          );
+                          return;
+                        }
+                        if (!k || !s) {
+                          Alert.alert(
+                            'Paper keys',
+                            'Enter both Key ID and Secret, or leave both empty and tap Save to clear stored paper keys.',
+                          );
+                          return;
+                        }
+                        void (async () => {
+                          setPaperKeyBusy(true);
+                          try {
+                            const next = await patchSettings({
+                              alpaca_paper_key: k,
+                              alpaca_paper_secret: s,
+                            });
+                            setData(next);
+                            setPaperKeyId('');
+                            setPaperSecret('');
+                            invalidateCache('/account');
+                            invalidateCache('/positions');
+                            invalidateCache('/portfolio/history');
+                            showSaved('Paper keys saved');
+                          } catch (e) {
+                            Alert.alert('Paper keys', formatApiError(e));
+                          } finally {
+                            setPaperKeyBusy(false);
+                          }
+                        })();
+                      }}
+                      style={({ pressed }) => [
+                        styles.keysPrimaryBtn,
+                        styles.keysPrimaryBtnSpaced,
+                        paperKeyBusy && styles.keysBtnDisabled,
+                        pressed && !paperKeyBusy && styles.keysBtnPressed,
+                      ]}>
+                      {paperKeyBusy ? (
+                        <ActivityIndicator color={colors.inverseText} />
+                      ) : (
+                        <Text style={styles.keysPrimaryBtnText}>Save paper keys</Text>
+                      )}
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+
+              <View style={[styles.keysSubsection, styles.keysSubsectionDivider]}>
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.keysSubHeader,
+                    pressed && styles.keysSubHeaderPressed,
+                  ]}
+                  onPress={() => setLiveKeysExpanded((o) => !o)}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: liveKeysExpanded }}
+                  accessibilityLabel="Live trading keys">
+                  <View style={styles.keysSubHeaderText}>
+                    <Text style={styles.keysSubTitle}>Live</Text>
+                    <Text
+                      style={[
+                        styles.keysSubBadge,
+                        data.live_eligible ? styles.keyStatusOk : styles.keyStatusWarn,
+                      ]}>
+                      {data.live_eligible ? 'Connected' : 'Not set'}
+                    </Text>
+                  </View>
+                  <MaterialIcons
+                    name={liveKeysExpanded ? 'expand-less' : 'expand-more'}
+                    size={22}
+                    color={colors.muted}
+                  />
+                </Pressable>
+                {liveKeysExpanded ? (
+                  <View style={styles.keysSubBody}>
+                    <Text style={styles.fieldLabel}>Key ID</Text>
+                    <View style={styles.secretInputWrap}>
+                      <TextInput
+                        style={styles.secretInput}
+                        value={liveKeyId}
+                        onChangeText={setLiveKeyId}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        editable={!liveKeyBusy}
+                        placeholder="AK…"
+                        placeholderTextColor={colors.mutedLight}
+                      />
+                    </View>
+                    <Text style={styles.fieldLabel}>Secret</Text>
+                    <View style={styles.secretInputWrap}>
+                      <TextInput
+                        style={styles.secretInput}
+                        value={liveSecret}
+                        onChangeText={setLiveSecret}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        editable={!liveKeyBusy}
+                        secureTextEntry
+                        placeholder="••••••••"
+                        placeholderTextColor={colors.mutedLight}
+                      />
+                    </View>
+                    <Pressable
+                      disabled={liveKeyBusy}
+                      onPress={() => {
+                        const k = liveKeyId.trim();
+                        const s = liveSecret.trim();
+                        if (!k && !s) {
+                          Alert.alert(
+                            'Clear live keys?',
+                            'Remove live credentials from the server. You will not be able to enable live mode until keys are set again.',
+                            [
+                              { text: 'Cancel', style: 'cancel' },
+                              {
+                                text: 'Clear',
+                                style: 'destructive',
+                                onPress: () => {
+                                  void (async () => {
+                                    setLiveKeyBusy(true);
+                                    try {
+                                      const next = await patchSettings({
+                                        alpaca_live_key: '',
+                                        alpaca_live_secret: '',
+                                      });
+                                      setData(next);
+                                      setLiveKeyId('');
+                                      setLiveSecret('');
+                                      invalidateCache('/account');
+                                      invalidateCache('/positions');
+                                      invalidateCache('/portfolio/history');
+                                      showSaved('Live keys cleared');
+                                    } catch (e) {
+                                      Alert.alert('Live keys', formatApiError(e));
+                                    } finally {
+                                      setLiveKeyBusy(false);
+                                    }
+                                  })();
+                                },
+                              },
+                            ],
+                          );
+                          return;
+                        }
+                        if (!k || !s) {
+                          Alert.alert(
+                            'Live keys',
+                            'Enter both Key ID and Secret, or leave both empty and tap Save to clear stored live keys.',
+                          );
+                          return;
+                        }
+                        void (async () => {
+                          setLiveKeyBusy(true);
+                          try {
+                            const next = await patchSettings({
+                              alpaca_live_key: k,
+                              alpaca_live_secret: s,
+                            });
+                            setData(next);
+                            setLiveKeyId('');
+                            setLiveSecret('');
+                            invalidateCache('/account');
+                            invalidateCache('/positions');
+                            invalidateCache('/portfolio/history');
+                            showSaved('Live keys saved');
+                          } catch (e) {
+                            Alert.alert('Live keys', formatApiError(e));
+                          } finally {
+                            setLiveKeyBusy(false);
+                          }
+                        })();
+                      }}
+                      style={({ pressed }) => [
+                        styles.keysPrimaryBtn,
+                        styles.keysPrimaryBtnSpaced,
+                        liveKeyBusy && styles.keysBtnDisabled,
+                        pressed && !liveKeyBusy && styles.keysBtnPressed,
+                      ]}>
+                      {liveKeyBusy ? (
+                        <ActivityIndicator color={colors.inverseText} />
+                      ) : (
+                        <Text style={styles.keysPrimaryBtnText}>Save live keys</Text>
+                      )}
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
+        </View>
 
         <View style={styles.card}>
           <View style={styles.row}>
@@ -128,6 +497,7 @@ export default function SettingsScreen() {
                 try {
                   const next = await setAutoTrade({ enabled: v });
                   setData(next);
+                  showSaved('Saved');
                 } catch (e) {
                   Alert.alert('Error', formatApiError(e));
                 }
@@ -145,11 +515,44 @@ export default function SettingsScreen() {
             try {
               const next = await patchSettings({ risk_pct: v });
               setData(next);
+              showSaved('Saved');
             } catch (e) {
               Alert.alert('Error', formatApiError(e));
             }
           }}
         />
+
+        <View style={styles.card}>
+          <View style={styles.row}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.cardTitle}>Day trading preset</Text>
+              <Text style={styles.hint}>
+                On: intraday-style caps (shorter max position hold, fewer concurrent names, tighter
+                gates). Off: swing-style defaults (max hold timer off, looser caps).
+              </Text>
+              <Text style={styles.hint}>{TRADING_STYLE_DISCLAIMER}</Text>
+            </View>
+            <Switch
+              value={data.day_trading === true}
+              onValueChange={async (v) => {
+                try {
+                  setData((prev) => (prev ? { ...prev, day_trading: v } : prev));
+                  const next = await patchSettings({ day_trading: v });
+                  setData((prev) =>
+                    prev ? { ...prev, ...next, day_trading: next.day_trading ?? v } : null,
+                  );
+                  showSaved('Saved');
+                } catch (e) {
+                  Alert.alert('Error', formatApiError(e));
+                  void refresh();
+                }
+              }}
+              trackColor={switchTrack}
+              thumbColor={colors.bg}
+              ios_backgroundColor={colors.border}
+            />
+          </View>
+        </View>
 
         <View style={styles.card}>
           <View style={styles.row}>
@@ -180,6 +583,7 @@ export default function SettingsScreen() {
                 try {
                   const next = await patchSettings({ ai_learning_enabled: v });
                   setData(next);
+                  showSaved('Saved');
                 } catch (e) {
                   Alert.alert('Error', formatApiError(e));
                 }
@@ -247,6 +651,7 @@ export default function SettingsScreen() {
                     penny_stock_mode: v,
                   });
                   setData(next);
+                  showSaved('Saved');
                 } catch (e) {
                   Alert.alert('Penny stock mode', formatApiError(e));
                 } finally {
@@ -280,6 +685,7 @@ export default function SettingsScreen() {
                 try {
                   const next = await patchSettings({ auto_follow_ai_top_symbol: v });
                   setData(next);
+                  showSaved('Saved');
                 } catch (e) {
                   Alert.alert('Settings', formatApiError(e));
                 }
@@ -334,6 +740,7 @@ export default function SettingsScreen() {
                       try {
                         const next = await patchSettings({ default_symbol: sym });
                         setData(next);
+                        showSaved('Saved');
                       } catch (e) {
                         Alert.alert('Error', formatApiError(e));
                       }
@@ -362,6 +769,7 @@ export default function SettingsScreen() {
               try {
                 const next = await setLiveMode({ enabled: live });
                 setData(next);
+                showSaved(live ? 'Live mode enabled' : 'Paper mode');
               } catch (e: unknown) {
                 Alert.alert('Live trading', formatApiError(e));
               }
@@ -376,6 +784,31 @@ export default function SettingsScreen() {
 function createSettingsStyles(c: TradingPalette) {
   return StyleSheet.create({
     safe: { flex: 1, backgroundColor: c.bg },
+    splashWrap: { flex: 1, paddingHorizontal: 20, paddingTop: 8 },
+    splashCenter: {
+      flex: 1,
+      justifyContent: 'center',
+      alignItems: 'center',
+      paddingVertical: 32,
+    },
+    loadingCaption: {
+      marginTop: 20,
+      fontSize: 15,
+      color: c.muted,
+      textAlign: 'center',
+    },
+    retryBtn: {
+      alignSelf: 'flex-start',
+      marginTop: 16,
+      paddingVertical: 12,
+      paddingHorizontal: 18,
+      borderRadius: TradingRadii.input,
+      backgroundColor: c.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+    },
+    retryBtnPressed: { opacity: 0.75 },
+    retryBtnText: { color: c.text, fontSize: 16, fontWeight: '600' },
     content: { paddingHorizontal: 20, paddingTop: 8, paddingBottom: 12, gap: 12 },
     title: {
       color: c.text,
@@ -398,6 +831,88 @@ function createSettingsStyles(c: TradingPalette) {
     keyStatusOk: { color: c.profit },
     keyStatusWarn: { color: c.warning },
     keyStatusUnknown: { color: c.mutedLight },
+    alpacaMainHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10,
+    },
+    alpacaMainHeaderPressed: { opacity: 0.72 },
+    alpacaMainHeaderText: { flex: 1, minWidth: 0 },
+    alpacaMainSummary: {
+      color: c.muted,
+      fontSize: 13,
+      marginTop: 5,
+      lineHeight: 18,
+    },
+    alpacaExpanded: {
+      marginTop: 14,
+      paddingTop: 14,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: c.borderHairline,
+      gap: 2,
+    },
+    keysSubsection: {
+      borderRadius: TradingRadii.input,
+      overflow: 'hidden',
+    },
+    keysSubsectionDivider: {
+      marginTop: 8,
+      paddingTop: 8,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: c.borderHairline,
+    },
+    keysSubHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingVertical: 11,
+      paddingHorizontal: 2,
+      gap: 10,
+    },
+    keysSubHeaderPressed: { opacity: 0.72 },
+    keysSubHeaderText: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      flexWrap: 'wrap',
+      gap: 10,
+      minWidth: 0,
+    },
+    keysSubTitle: { color: c.text, fontSize: 15, fontWeight: '700' },
+    keysSubBadge: { fontSize: 12, fontWeight: '700' },
+    keysSubBody: { paddingBottom: 4 },
+    fieldLabel: {
+      color: c.textSecondary,
+      fontSize: 13,
+      fontWeight: '600',
+      marginTop: 10,
+    },
+    secretInputWrap: {
+      marginTop: 6,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+      borderRadius: TradingRadii.input,
+      backgroundColor: c.bg,
+      paddingHorizontal: 12,
+    },
+    secretInput: {
+      paddingVertical: 11,
+      color: c.text,
+      fontSize: 16,
+    },
+    keysPrimaryBtn: {
+      backgroundColor: c.inverseBg,
+      paddingVertical: 12,
+      borderRadius: TradingRadii.pill,
+      alignItems: 'center',
+      justifyContent: 'center',
+      minHeight: 44,
+    },
+    keysPrimaryBtnSpaced: { marginTop: 14 },
+    keysPrimaryBtnText: { color: c.inverseText, fontWeight: '700', fontSize: 14 },
+    keysBtnDisabled: { opacity: 0.55 },
+    keysBtnPressed: { opacity: 0.85 },
     lastRun: { marginTop: 12 },
     lastRunHeader: {
       flexDirection: 'row',

@@ -40,6 +40,13 @@ server/data/penny_watchlist.json
 # typescript
 *.tsbuildinfo
 
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
 app-example
 
 # generated native folders

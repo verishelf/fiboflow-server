@@ -237,6 +237,11 @@ def scan_targets_for_ai_ranking(
         if len(ordered) >= cap:
             break
         push(s)
+    if not ordered:
+        for s in resolve_assets_for_execution(settings, sel):
+            if len(ordered) >= cap:
+                break
+            push(s)
     return ordered
 
 

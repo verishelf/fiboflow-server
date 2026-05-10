@@ -16,7 +16,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
 import broker as broker_mod
-from ai_cycle import pick_highest_confidence_symbol, run_ai_scanner_pass
+from ai_cycle import (
+    _bootstrap_trailing_for_open_longs,
+    _process_trailing_exits,
+    _strip_trails_for_broker_symbol,
+    pick_highest_confidence_symbol,
+    run_ai_scanner_pass,
+    run_scanner_signal_exits_http,
+)
+from trailing_stop import init_trail
 from ai_chat import run_dashboard_chat
 from ai_learning import (
     ai_learning_cycle,
@@ -25,19 +33,30 @@ from ai_learning import (
     suggestion_to_runtime,
 )
 from config import get_settings
+from day_trading_presets import apply_day_trading_style
 from database import (
-    fetch_asset_ai_snapshots,
     fetch_latest_ai_learning_suggestion,
     fetch_trades,
     insert_trade,
+    insert_trader_activity_event,
+    fetch_trader_activity_events,
     load_settings_row,
     persist_settings_row,
 )
 from equity_baseline import read_day_start, set_day_start
 from market_data import bars_for_symbol
-from performance import aggregate_paper_eligibility, detailed_strategy_analytics, metrics_for_strategy
+from performance import (
+    aggregate_paper_eligibility,
+    detailed_strategy_analytics,
+    metrics_for_strategy,
+    paper_live_parity_snapshot,
+    paper_scale_readiness,
+    pnl_attribution_by_exit_reason,
+    slippage_summary,
+    strategy_edge_snapshot,
+)
 from strategy_optimizer import strategy_weight_map
-from portfolio_manager import position_market_value
+from portfolio_manager import allows_new_entry, position_market_value
 from risk_manager import (
     adjusted_risk_pct,
     clamp_buy_qty_for_equity,
@@ -48,28 +67,19 @@ from strategy import StrategyOutput, fibonacci_strategy, hybrid_strategy, standa
 from market_hours import effective_symbol_for_loop, is_us_equity_regular_session_open
 from symbols import normalize_symbol, symbols_same_instrument
 from trade_filter import DailyTradeCounter
-from market_regime import detect_regime
 from kill_switch import check_kill_switch, consecutive_losses_from_trades
 from market_bars import fetch_bars_dataframe
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
-from ai_asset_selector import (
-    normalize_selection_maps,
-    resolve_dashboard_universe,
-    run_ai_asset_ranking,
-    scan_targets_for_ai_ranking,
-)
+from ai_asset_selector import normalize_selection_maps
 from penny_scanner import (
     load_watchlist_json,
-    load_watchsymbol_strings,
     maybe_run_scheduled_penny_scan,
     run_penny_scan_job,
 )
-from alpaca_universe import fetch_tradable_universe_symbols
-from scanner import scan_opportunities, top_opportunities
 from strategy_engine.backtest import run_simple_backtest
 from strategy_engine.manager import engine_result_to_dict, evaluate_symbol, indicator_snapshot
 from strategy_engine.risk_limits import daily_loss_hit
-from trade_attribution import strategy_engine_buy_decision
+from trade_attribution import build_decision, strategy_engine_buy_decision
 
 SE_STRATEGY = "STRATEGY_ENGINE"
 
@@ -238,10 +248,16 @@ settings = get_settings()
 brokers = broker_mod.get_brokers(settings)
 
 
+def _refresh_brokers() -> None:
+    """Rebuild Alpaca clients after credentials change in memory."""
+    global brokers
+    brokers = broker_mod.get_brokers(settings)
+
+
 class AppState:
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
-        self.auto_trade = False
+        self.auto_trade = True
         self.risk_pct = 0.20
         self.auto_follow_ai_top_symbol = True
         self.strategies: dict[str, bool] = {
@@ -266,6 +282,9 @@ class AppState:
         self.ai_learning_last_monotonic: float = 0.0
         self.strategy_engine: dict[str, Any] = _default_strategy_engine()
         self.activity_log: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_LOG_MAX)
+        # None = never applied day/swing presets (env risk defaults). True/False = explicit choice.
+        self.day_trading: bool | None = None
+        self.auto_sell_scanner_signal: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -279,6 +298,8 @@ class AppState:
             "ai_asset_selection": normalize_selection_maps(self.ai_asset_selection),
             "ai_learning_enabled": self.ai_learning_enabled,
             "strategy_engine": _merge_strategy_engine(self.strategy_engine),
+            "day_trading": self.day_trading,
+            "auto_sell_scanner_signal": self.auto_sell_scanner_signal,
         }
 
 
@@ -314,6 +335,27 @@ def _load_persisted_state() -> None:
         state.ai_asset_selection = normalize_selection_maps(row["ai_asset_selection"])
     if row.get("strategy_engine") is not None and isinstance(row["strategy_engine"], dict):
         state.strategy_engine = _merge_strategy_engine(row["strategy_engine"])
+    if "day_trading" in row and row["day_trading"] is not None:
+        state.day_trading = bool(row["day_trading"])
+        apply_day_trading_style(settings, day_trading=state.day_trading)
+    elif "day_trading" in row and row["day_trading"] is None:
+        state.day_trading = None
+
+    if row.get("auto_sell_scanner_signal") is not None:
+        state.auto_sell_scanner_signal = bool(row["auto_sell_scanner_signal"])
+
+    for attr in (
+        "alpaca_paper_key",
+        "alpaca_paper_secret",
+        "alpaca_live_key",
+        "alpaca_live_secret",
+    ):
+        if attr not in row:
+            continue
+        val = row.get(attr)
+        if val is None:
+            continue
+        setattr(settings, attr, str(val))
 
 
 def enabled_profile_keys(enabled: dict[str, bool]) -> list[str]:
@@ -330,22 +372,30 @@ def enabled_profile_keys(enabled: dict[str, bool]) -> list[str]:
     return []
 
 
-def _persist_state() -> None:
-    persist_settings_row(
-        settings,
-        state.user_id,
-        {
-            "auto_trade": state.auto_trade,
-            "risk_pct": state.risk_pct,
-            "auto_follow_ai_top_symbol": state.auto_follow_ai_top_symbol,
-            "strategies": state.strategies,
-            "paper_or_live": state.paper_or_live,
-            "default_symbol": state.default_symbol,
-            "ai_asset_selection": normalize_selection_maps(state.ai_asset_selection),
-            "ai_learning_enabled": state.ai_learning_enabled,
-            "strategy_engine": _merge_strategy_engine(state.strategy_engine),
-        },
-    )
+def _state_persist_payload(*, include_alpaca_keys: bool = False) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "auto_trade": state.auto_trade,
+        "risk_pct": state.risk_pct,
+        "auto_follow_ai_top_symbol": state.auto_follow_ai_top_symbol,
+        "strategies": state.strategies,
+        "paper_or_live": state.paper_or_live,
+        "default_symbol": state.default_symbol,
+        "ai_asset_selection": normalize_selection_maps(state.ai_asset_selection),
+        "ai_learning_enabled": state.ai_learning_enabled,
+        "strategy_engine": _merge_strategy_engine(state.strategy_engine),
+        "day_trading": state.day_trading,
+        "auto_sell_scanner_signal": state.auto_sell_scanner_signal,
+    }
+    if include_alpaca_keys:
+        payload["alpaca_paper_key"] = settings.alpaca_paper_key
+        payload["alpaca_paper_secret"] = settings.alpaca_paper_secret
+        payload["alpaca_live_key"] = settings.alpaca_live_key
+        payload["alpaca_live_secret"] = settings.alpaca_live_secret
+    return payload
+
+
+def _persist_state(*, include_alpaca_keys: bool = False) -> None:
+    persist_settings_row(settings, state.user_id, _state_persist_payload(include_alpaca_keys=include_alpaca_keys))
 
 
 def _strategy_engine_eval_sync(
@@ -463,10 +513,12 @@ async def trading_loop() -> None:
                             )
 
                         saved = await ev_loop.run_in_executor(None, _job)
-                        if saved:
-                            async with state.lock:
+                        async with state.lock:
+                            # Always advance schedule after an attempt so we don't spam OpenAI every poll
+                            # when trades are below minimums or the model returns empty JSON.
+                            state.ai_learning_last_monotonic = time.monotonic()
+                            if saved:
                                 state.ai_learning_runtime = suggestion_to_runtime(saved)
-                                state.ai_learning_last_monotonic = time.monotonic()
                     except Exception:
                         pass
 
@@ -485,20 +537,30 @@ async def trading_loop() -> None:
                     snap["order_mode"] = mode_fetch
                     acct_bg = broker_mod.get_account(brokers, mode_fetch)
                     snap["account_status"] = acct_bg.get("status")
-                    snap["equity"] = float(acct_bg.get("equity", 0) or 0)
+                    st_bg = str(acct_bg.get("status") or "")
+                    snap["equity"] = (
+                        0.0
+                        if st_bg in ("disconnected", "error")
+                        else broker_mod.account_equity_usd(acct_bg)
+                    )
                 except Exception:
                     pass
             else:
                 mode, _ = await _effective_mode()
                 snap["order_mode"] = mode
                 acct = broker_mod.get_account(brokers, mode)
-                equity = float(acct.get("equity", 0) or 0)
+                st_live = str(acct.get("status") or "")
+                equity = (
+                    0.0
+                    if st_live in ("disconnected", "error")
+                    else broker_mod.account_equity_usd(acct)
+                )
                 buying_power = broker_mod.resolve_buying_power_for_sizing(acct)
                 snap["account_status"] = acct.get("status")
                 snap["equity"] = equity
                 equity_size = equity_for_position_sizing(equity, buying_power or None)
 
-                if equity <= 0 or acct.get("status") == "disconnected":
+                if equity <= 0 or st_live in ("disconnected", "error"):
                     snap["note"] = "Cannot trade: account equity is 0 or Alpaca keys missing."
                 else:
                     se_cfg = se_cfg_locked
@@ -582,7 +644,25 @@ async def trading_loop() -> None:
                                     if sig_se == "HOLD":
                                         snap["note"] = "Strategy engine: HOLD."
                                     elif sig_se == "BUY" and qty_float <= 0:
-                                        q = q_sug if q_sug > 0 else shares_for_risk(equity_size, risk_use, price)
+                                        # ATR%-aware sizing for the strategy-engine path. If the
+                                        # engine already recommended a qty (q_sug) we trust it;
+                                        # otherwise we fall back to risk-based sizing using a
+                                        # clamped ATR% derived from recent closes.
+                                        if q_sug > 0:
+                                            q = q_sug
+                                        else:
+                                            _recent = closes_se[max(0, int(closes_se.size) - 20):]
+                                            _deltas = [
+                                                abs(float(_recent[i]) - float(_recent[i - 1]))
+                                                for i in range(1, int(_recent.size))
+                                            ]
+                                            _atr_abs = (
+                                                (sum(_deltas) / len(_deltas)) if _deltas else price * 0.01
+                                            )
+                                            atr_pct_se = (_atr_abs / price) if price > 0 else 0.0
+                                            q = shares_for_risk(
+                                                equity_size, risk_use, price, atr_pct=atr_pct_se
+                                            )
                                         q = max(0.0, math.floor(q * 1000000) / 1000000)
                                         if q <= 0:
                                             q = 1.0 if price * 1.0 <= equity_size * 0.95 else 0.0
@@ -602,6 +682,43 @@ async def trading_loop() -> None:
                                                 buying_power_cap=buying_power if buying_power > 0 else None,
                                             )
                                         if q > 0:
+                                            # Portfolio gate: reject if it would push us past
+                                            # max_open_positions or the asset-class bucket cap.
+                                            ok_pf, why_pf = allows_new_entry(
+                                                symbol=symbol,
+                                                positions=pos_list,
+                                                equity=equity,
+                                                planned_notional=q * price,
+                                                max_asset_pct=float(settings.max_asset_exposure_pct),
+                                                max_open_positions=int(settings.max_open_positions),
+                                                max_bucket_pct=float(settings.max_correlation_bucket_pct),
+                                            )
+                                            if not ok_pf:
+                                                snap["note"] = (
+                                                    f"Strategy engine BUY blocked by portfolio gate: {why_pf}"
+                                                )
+                                                q = 0.0
+                                        if q > 0:
+                                            try:
+                                                from corr_buckets import passes_corr_gate
+
+                                                ok_cg, why_cg, cg_dbg = passes_corr_gate(
+                                                    candidate=symbol,
+                                                    planned_notional=q * price,
+                                                    positions=pos_list,
+                                                    equity=equity,
+                                                    mode=mode,
+                                                    settings=settings,
+                                                )
+                                                if not ok_cg:
+                                                    snap["note"] = (
+                                                        f"Strategy engine BUY blocked: {why_cg}"
+                                                    )
+                                                    snap["corr_bucket"] = cg_dbg
+                                                    q = 0.0
+                                            except Exception:
+                                                pass
+                                        if q > 0:
                                             se_dec = strategy_engine_buy_decision(
                                                 consensus=sig_se,
                                                 components=[
@@ -615,11 +732,25 @@ async def trading_loop() -> None:
                                                     "daily_loss_halt": False,
                                                 },
                                                 sizing={"qty": q, "price": price, "suggested_qty": q_sug},
+                                                atr_pct_used=atr_pct_se,
                                             )
                                             try:
-                                                order = broker_mod.place_market_order(
-                                                    brokers, mode, symbol, "BUY", q
+                                                order = broker_mod.smart_buy(
+                                                    brokers,
+                                                    mode,
+                                                    symbol,
+                                                    q,
+                                                    reference_price=float(price),
+                                                    equity=float(equity),
+                                                    settings=settings,
                                                 )
+                                                se_dec["execution_path"] = order.get("execution_path")
+                                                if order.get("limit_price") is not None:
+                                                    se_dec["limit_price"] = order.get("limit_price")
+                                                if order.get("filled_avg_price") is not None:
+                                                    se_dec["fill_price"] = order.get("filled_avg_price")
+                                                if order.get("children_count"):
+                                                    se_dec["children_count"] = order.get("children_count")
                                                 insert_trade(
                                                     settings,
                                                     uid,
@@ -632,9 +763,12 @@ async def trading_loop() -> None:
                                                     None,
                                                     "filled",
                                                     order.get("id"),
+                                                    risk_used=risk_use,
                                                     decision=se_dec,
                                                 )
-                                                snap["note"] = f"Strategy engine BUY qty={q}"
+                                                snap["note"] = (
+                                                    f"Strategy engine BUY qty={q} via {order.get('execution_path') or 'market'}"
+                                                )
                                             except Exception as ex:
                                                 insert_trade(
                                                     settings,
@@ -648,7 +782,12 @@ async def trading_loop() -> None:
                                                     None,
                                                     f"error:{ex}",
                                                     None,
-                                                    decision={**se_dec, "submit_error": str(ex)},
+                                                    risk_used=risk_use,
+                                                    decision={
+                                                        **se_dec,
+                                                        "submit_error": str(ex),
+                                                        "status": "error",
+                                                    },
                                                 )
                                                 snap["note"] = f"Strategy engine BUY failed: {ex}"
                                         else:
@@ -666,6 +805,14 @@ async def trading_loop() -> None:
                                                 )
                                     elif sig_se == "SELL" and qty_float > 0:
                                         close_sym = cur["symbol"] if cur else symbol
+                                        se_exit_extra = {
+                                            "consensus": sig_se,
+                                            "components": [
+                                                {"s": c.strategy_id, "sig": c.signal}
+                                                for c in er.components
+                                            ],
+                                            "symbol": close_sym,
+                                        }
                                         try:
                                             order = broker_mod.close_position(brokers, mode, close_sym)
                                             est = (
@@ -685,6 +832,12 @@ async def trading_loop() -> None:
                                                 est,
                                                 "filled",
                                                 order.get("id") if order else None,
+                                                decision=build_decision(
+                                                    side="SELL",
+                                                    exit_reason="counter_signal",
+                                                    source="strategy_engine",
+                                                    extra=se_exit_extra,
+                                                ),
                                             )
                                             snap["note"] = "Strategy engine: position closed."
                                         except Exception as ex:
@@ -700,6 +853,16 @@ async def trading_loop() -> None:
                                                 None,
                                                 f"error:{ex}",
                                                 None,
+                                                decision=build_decision(
+                                                    side="SELL",
+                                                    exit_reason="submit_error",
+                                                    source="strategy_engine",
+                                                    extra={
+                                                        **se_exit_extra,
+                                                        "submit_error": str(ex),
+                                                        "intended_exit_reason": "counter_signal",
+                                                    },
+                                                ),
                                             )
                                             snap["note"] = f"Strategy engine SELL failed: {ex}"
                                     else:
@@ -744,6 +907,21 @@ async def trading_loop() -> None:
                         )
                         snap["symbol"] = sym_for_bars
                     else:
+                        # Classic path used to rely solely on a counter-signal SELL to exit
+                        # longs, which can hold dead trades for hours after the move is over.
+                        # Reuse the AI scanner's trailing-stop loop so the same ATR-based
+                        # stop + max-hold time-stop applies here too. Bootstrap covers
+                        # positions that were opened before this code shipped.
+                        try:
+                            _bootstrap_trailing_for_open_longs(settings, brokers, mode, state)
+                            classic_trail_notes = _process_trailing_exits(
+                                settings, brokers, mode, uid, state
+                            )
+                            if classic_trail_notes:
+                                snap["trail_events"] = classic_trail_notes
+                        except Exception as _trail_ex:
+                            snap["trail_events"] = [f"Trail loop error: {_trail_ex}"]
+
                         _, highs, lows, closes = bars_for_symbol(symbol, mode, settings)
                         snap["bars"] = int(closes.size)
                         if closes.size < 30:
@@ -771,14 +949,66 @@ async def trading_loop() -> None:
                             qty_float = float(cur["qty"]) if cur else 0.0
                             snap["position_qty"] = qty_float
 
+                            # ----------------------------------------------------------------
+                            # Daily kill switch for the classic MA / Fib / hybrid path. The AI
+                            # scanner (ai_cycle.py 227-241) and strategy engine (above) both
+                            # already gate on this; the classic path used to keep trading
+                            # straight through any drawdown. We block NEW BUYs when the switch
+                            # trips but still allow SELLs to exit so a runaway position can
+                            # always be flattened.
+                            # ----------------------------------------------------------------
+                            kill = False
+                            kill_reason = ""
+                            try:
+                                async with state.lock:
+                                    dkey = date.today().isoformat()
+                                    dk_cur, _ = read_day_start(state, mode)
+                                    if dk_cur != dkey:
+                                        set_day_start(state, mode, dkey, float(equity))
+                                    _, eq0_classic = read_day_start(state, mode)
+                                rows_hist_cls = fetch_trades(
+                                    settings, uid, strategy=None, paper_or_live=mode, limit=40
+                                )
+                                streak_cls = consecutive_losses_from_trades(rows_hist_cls)
+                                kill, kill_reason = check_kill_switch(
+                                    equity_baseline=eq0_classic,
+                                    equity_now=float(equity),
+                                    consecutive_losses=streak_cls,
+                                    max_daily_dd=float(settings.kill_switch_max_daily_dd),
+                                    max_loss_streak=int(settings.kill_switch_max_loss_streak),
+                                    skip_daily_dd_under_usd=float(
+                                        settings.kill_switch_skip_daily_dd_under_usd
+                                    ),
+                                )
+                            except Exception:
+                                kill = False
+                                kill_reason = ""
+                            if kill:
+                                snap["kill_switch"] = True
+
                             sig = out.signal
                             if sig == "HOLD":
                                 snap["note"] = (
                                     "No trade: strategy output is HOLD (wait for MA/Fib/hybrid alignment). "
                                     "Try enabling Hybrid only, or a shorter poll interval in server .env."
                                 )
+                            elif kill and sig == "BUY":
+                                # Tripped switch — block new exposure regardless of position state.
+                                snap["note"] = f"Kill switch: {kill_reason} — BUY blocked."
                             elif sig == "BUY" and qty_float <= 0:
-                                q = shares_for_risk(equity_size, risk_use, price)
+                                # ATR% from the same recent-bars deltas heuristic the AI scanner uses.
+                                # `shares_for_risk` clamps this to [0.4%, 4%] so calm names get
+                                # bigger orders and volatile names size down.
+                                _recent = closes[max(0, int(closes.size) - 20):]
+                                _deltas = [
+                                    abs(float(_recent[i]) - float(_recent[i - 1]))
+                                    for i in range(1, int(_recent.size))
+                                ]
+                                _atr_abs = (sum(_deltas) / len(_deltas)) if _deltas else price * 0.01
+                                atr_pct_classic = (_atr_abs / price) if price > 0 else 0.0
+                                q = shares_for_risk(
+                                    equity_size, risk_use, price, atr_pct=atr_pct_classic
+                                )
                                 q = max(0.0, math.floor(q * 1000000) / 1000000)
                                 if q <= 0:
                                     q = 1.0 if price * 1.0 <= equity_size * 0.95 else 0.0
@@ -797,8 +1027,116 @@ async def trading_loop() -> None:
                                         buying_power_cap=buying_power if buying_power > 0 else None,
                                     )
                                 if q > 0:
+                                    # Portfolio gate: max open positions + per asset-class bucket cap.
+                                    ok_pf, why_pf = allows_new_entry(
+                                        symbol=symbol,
+                                        positions=pos_list,
+                                        equity=equity,
+                                        planned_notional=q * price,
+                                        max_asset_pct=float(settings.max_asset_exposure_pct),
+                                        max_open_positions=int(settings.max_open_positions),
+                                        max_bucket_pct=float(settings.max_correlation_bucket_pct),
+                                    )
+                                    if not ok_pf:
+                                        snap["note"] = f"BUY blocked by portfolio gate: {why_pf}"
+                                        q = 0.0
+                                if q > 0:
                                     try:
-                                        order = broker_mod.place_market_order(brokers, mode, symbol, "BUY", q)
+                                        from corr_buckets import passes_corr_gate
+
+                                        ok_cg, why_cg, cg_dbg = passes_corr_gate(
+                                            candidate=symbol,
+                                            planned_notional=q * price,
+                                            positions=pos_list,
+                                            equity=equity,
+                                            mode=mode,
+                                            settings=settings,
+                                        )
+                                        if not ok_cg:
+                                            snap["note"] = f"BUY blocked: {why_cg}"
+                                            snap["corr_bucket"] = cg_dbg
+                                            q = 0.0
+                                    except Exception:
+                                        pass
+                                if q > 0 and strat_label == "hybrid" and bool(getattr(settings, "mtf_stack_enabled", True)):
+                                    try:
+                                        from mtf_stack import (
+                                            apply_5m_to_score,
+                                            compute_mtf_score,
+                                            passes_mtf_gate,
+                                        )
+
+                                        mtf_base = compute_mtf_score(symbol, mode, settings)
+                                        mtf_full = apply_5m_to_score(mtf_base, closes)
+                                        snap["mtf_stack"] = mtf_full
+                                        if not passes_mtf_gate(int(mtf_full.get("score") or 0), settings):
+                                            snap["note"] = (
+                                                f"BUY blocked by MTF stack: score "
+                                                f"{mtf_full.get('score')} < {settings.mtf_min_score}"
+                                            )
+                                            q = 0.0
+                                    except Exception as _mtf_ex:
+                                        snap.setdefault("warnings", []).append(
+                                            f"mtf_stack unavailable: {_mtf_ex}"
+                                        )
+                                if q > 0:
+                                    classic_entry_reason = {
+                                        "hybrid": "classic_hybrid",
+                                        "standard": "classic_standard",
+                                        "fibonacci": "classic_fibonacci",
+                                    }.get(strat_label, "classic_standard")
+                                    classic_meta = out.meta or {}
+                                    classic_mtf_ok = (
+                                        bool(classic_meta.get("mtf_ok"))
+                                        if "mtf_ok" in classic_meta
+                                        else None
+                                    )
+                                    classic_regime = (
+                                        "flat"
+                                        if classic_meta.get("flat_regime") is True
+                                        else (str(classic_meta.get("regime")) if classic_meta.get("regime") else None)
+                                    )
+                                    classic_buy_dec = build_decision(
+                                        side="BUY",
+                                        entry_reason=classic_entry_reason,
+                                        regime=classic_regime,
+                                        mtf_ok=classic_mtf_ok,
+                                        atr_pct_used=atr_pct_classic,
+                                        risk_pct_used=risk_use,
+                                        extra={
+                                            "strategy": strat_label,
+                                            "signal_meta": {
+                                                k: classic_meta.get(k)
+                                                for k in (
+                                                    "probability",
+                                                    "standard",
+                                                    "fibonacci",
+                                                    "trend",
+                                                    "rsi",
+                                                    "fib_proximity",
+                                                )
+                                                if k in classic_meta
+                                            },
+                                            "sizing": {"qty": q, "price": price},
+                                        },
+                                    )
+                                    try:
+                                        order = broker_mod.smart_buy(
+                                            brokers,
+                                            mode,
+                                            symbol,
+                                            q,
+                                            reference_price=float(price),
+                                            equity=float(equity),
+                                            settings=settings,
+                                        )
+                                        classic_buy_dec["execution_path"] = order.get("execution_path")
+                                        if order.get("limit_price") is not None:
+                                            classic_buy_dec["limit_price"] = order.get("limit_price")
+                                        if order.get("filled_avg_price") is not None:
+                                            classic_buy_dec["fill_price"] = order.get("filled_avg_price")
+                                        if order.get("children_count"):
+                                            classic_buy_dec["children_count"] = order.get("children_count")
                                         insert_trade(
                                             settings,
                                             uid,
@@ -811,7 +1149,31 @@ async def trading_loop() -> None:
                                             None,
                                             "filled",
                                             order.get("id"),
+                                            risk_used=risk_use,
+                                            decision=classic_buy_dec,
                                         )
+                                        # Register a trailing stop so this BUY isn't held forever.
+                                        # ATR is estimated from the last ~20 bars (same heuristic as
+                                        # _bootstrap_trailing_for_open_longs); the loop's process step
+                                        # will then walk it on every cycle.
+                                        try:
+                                            trails_map = getattr(state, "trailing_by_symbol", None)
+                                            if trails_map is None:
+                                                state.trailing_by_symbol = {}
+                                                trails_map = state.trailing_by_symbol
+                                            recent = closes[max(0, int(closes.size) - 20):]
+                                            deltas = [
+                                                abs(float(recent[i]) - float(recent[i - 1]))
+                                                for i in range(1, int(recent.size))
+                                            ]
+                                            atr_est = (sum(deltas) / len(deltas)) if deltas else price * 0.01
+                                            atr_est = max(atr_est, price * 0.005)
+                                            trail = init_trail(
+                                                normalize_symbol(symbol), price, q, atr_est
+                                            )
+                                            trails_map[normalize_symbol(symbol).upper()] = trail.to_dict()
+                                        except Exception:
+                                            pass
                                         snap["note"] = f"BUY submitted qty={q}"
                                     except Exception as ex:
                                         insert_trade(
@@ -826,6 +1188,12 @@ async def trading_loop() -> None:
                                             None,
                                             f"error:{ex}",
                                             None,
+                                            risk_used=risk_use,
+                                            decision={
+                                                **classic_buy_dec,
+                                                "submit_error": str(ex),
+                                                "status": "error",
+                                            },
                                         )
                                         snap["note"] = f"BUY failed: {ex}"
                                 else:
@@ -835,6 +1203,16 @@ async def trading_loop() -> None:
                                     )
                             elif sig == "SELL" and qty_float > 0:
                                 close_sym = cur["symbol"] if cur else symbol
+                                classic_meta_sell = out.meta or {}
+                                classic_exit_extra = {
+                                    "strategy": strat_label,
+                                    "symbol": close_sym,
+                                    "signal_meta": {
+                                        k: classic_meta_sell.get(k)
+                                        for k in ("probability", "standard", "fibonacci", "trend", "rsi")
+                                        if k in classic_meta_sell
+                                    },
+                                }
                                 try:
                                     order = broker_mod.close_position(brokers, mode, close_sym)
                                     est = (price - float(cur["avg_entry_price"])) * qty_float if cur else None
@@ -850,6 +1228,12 @@ async def trading_loop() -> None:
                                         est,
                                         "filled",
                                         order.get("id") if order else None,
+                                        decision=build_decision(
+                                            side="SELL",
+                                            exit_reason="counter_signal",
+                                            source=f"classic_{strat_label}",
+                                            extra=classic_exit_extra,
+                                        ),
                                     )
                                     snap["note"] = "SELL / close position submitted."
                                 except Exception as ex:
@@ -865,6 +1249,16 @@ async def trading_loop() -> None:
                                         None,
                                         f"error:{ex}",
                                         None,
+                                        decision=build_decision(
+                                            side="SELL",
+                                            exit_reason="submit_error",
+                                            source=f"classic_{strat_label}",
+                                            extra={
+                                                **classic_exit_extra,
+                                                "submit_error": str(ex),
+                                                "intended_exit_reason": "counter_signal",
+                                            },
+                                        ),
                                     )
                                     snap["note"] = f"SELL failed: {ex}"
                             elif sig == "SELL" and qty_float <= 0:
@@ -883,9 +1277,23 @@ async def trading_loop() -> None:
         except Exception as e:
             snap["note"] = f"Loop error: {e}"
         finally:
+            evt: dict[str, Any] | None = None
+            uid_log = ""
             async with state.lock:
                 state.trader_snapshot = dict(snap)
-                state.activity_log.append(_activity_event_from_snap(snap))
+                evt = _activity_event_from_snap(snap)
+                evt["event_id"] = str(uuid.uuid4())
+                state.activity_log.append(evt)
+                uid_log = state.user_id
+            mode_pm = str(snap.get("order_mode") or "").strip().lower()
+            if mode_pm not in ("paper", "live"):
+                mode_pm = "paper"
+            insert_trader_activity_event(
+                settings,
+                uid_log,
+                mode_pm,
+                evt,
+            )
             await asyncio.sleep(interval)
 
 
@@ -930,6 +1338,7 @@ async def _penny_scheduler_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _load_persisted_state()
+    _refresh_brokers()
     state.ai_learning_last_monotonic = time.monotonic()
     task = asyncio.create_task(trading_loop())
     ml_task: asyncio.Task | None = None
@@ -964,6 +1373,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+if settings.api_rate_limit_per_minute and int(settings.api_rate_limit_per_minute) > 0:
+    from rate_limit_middleware import InMemoryRateLimitMiddleware  # noqa: E402
+
+    app.add_middleware(
+        InMemoryRateLimitMiddleware,
+        per_minute=int(settings.api_rate_limit_per_minute),
+    )
+
+from api_auth_middleware import FiboflowSecurityMiddleware  # noqa: E402
+
+app.add_middleware(
+    FiboflowSecurityMiddleware,
+    static_token=str(settings.api_bearer_token or ""),
+    supabase_jwt_secret=str(settings.supabase_jwt_secret or ""),
+    default_user_id=str(settings.default_user_id or "").strip()
+    or "00000000-0000-0000-0000-000000000001",
+)
+
+from routers import register_all_routers  # noqa: E402
+
+register_all_routers(app)
 
 
 class ToggleBody(BaseModel):
@@ -1016,7 +1447,26 @@ class SelectedAssetsBody(BaseModel):
     penny_stock_mode: bool | None = None
 
 
+class RiskControlsPatch(BaseModel):
+    """Live-tunable risk knobs surfaced in the Settings UI.
+
+    Mutates the Pydantic `Settings` instance in-process; persists to env-derived
+    defaults on next process restart but takes effect immediately for the
+    trading loop, kill switch, portfolio gate, and trailing-stop hold timer.
+    """
+
+    kill_switch_max_daily_dd: float | None = Field(default=None, ge=0.0, le=1.0)
+    kill_switch_max_loss_streak: int | None = Field(default=None, ge=0, le=100)
+    kill_switch_skip_daily_dd_under_usd: float | None = Field(default=None, ge=0.0)
+    max_open_positions: int | None = Field(default=None, ge=0, le=200)
+    max_correlation_bucket_pct: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_position_hold_sec: float | None = Field(default=None, ge=0.0)
+    max_asset_exposure_pct: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
 class SettingsPatch(BaseModel):
+    """PATCH body; omit Alpaca fields to leave unchanged, send empty string to clear."""
+
     auto_trade: bool | None = None
     risk_pct: float | None = None
     strategies: dict[str, bool] | None = None
@@ -1025,6 +1475,16 @@ class SettingsPatch(BaseModel):
     auto_follow_ai_top_symbol: bool | None = None
     ai_learning_enabled: bool | None = None
     strategy_engine: dict[str, Any] | None = None
+    risk_controls: RiskControlsPatch | None = None
+    auto_sell_scanner_signal: bool | None = None
+    day_trading: bool | None = Field(
+        default=None,
+        description="When set, applies day vs swing bundled risk presets on the server.",
+    )
+    alpaca_paper_key: str | None = None
+    alpaca_paper_secret: str | None = None
+    alpaca_live_key: str | None = None
+    alpaca_live_secret: str | None = None
 
 
 class StrategyEngineBacktestBody(BaseModel):
@@ -1130,66 +1590,6 @@ async def _dashboard_chat_context() -> dict[str, Any]:
     }
 
 
-@app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
-@app.get("/qengine/status")
-def qengine_status() -> dict[str, Any]:
-    """Self-improving layer flags + move-regressor artifact (no secrets)."""
-    from qengine.models.move_regressor import get_move_model, move_model_path
-
-    mm = get_move_model(settings)
-    mp = move_model_path(settings)
-    return {
-        "qengine_enabled": bool(getattr(settings, "qengine_enabled", True)),
-        "min_execution_confidence": float(getattr(settings, "qengine_min_execution_confidence", 0.7)),
-        "epsilon_greedy": float(getattr(settings, "qengine_epsilon_greedy", 0.2)),
-        "move_model_enabled": bool(getattr(settings, "qengine_move_model_enabled", True)),
-        "move_model_path": str(mp),
-        "move_model_available": mm.is_available,
-        "layout": {
-            "data": "server/qengine/features",
-            "models": "server/qengine/models",
-            "strategies": "server/qengine/strategies",
-            "backtesting": "server/qengine/backtesting",
-            "risk": "server/qengine/risk (use trade_filter + smart_risk + trailing_stop)",
-            "analytics": "server/qengine/analytics",
-            "rl": "server/qengine/rl",
-        },
-    }
-
-
-@app.get("/ticker-marquee")
-def ticker_marquee() -> dict[str, Any]:
-    """Latest price + change vs ~4h lookback on 1m bars for SCAN_ASSETS (watchlist ticker)."""
-    mode = _resolved_broker_mode()
-    items: list[dict[str, Any]] = []
-    for sym_raw in settings.scan_assets_list():
-        sym = sym_raw.strip()
-        if not sym:
-            continue
-        _, _, _, closes = bars_for_symbol(sym, mode, settings, limit_days=3)
-        if closes.size < 2:
-            items.append({"symbol": sym.upper(), "price": None, "change_pct": None})
-            continue
-        last = float(closes[-1])
-        look = min(240, int(closes.size) - 1)
-        prev = float(closes[-1 - look]) if look > 0 else last
-        chg = ((last - prev) / prev * 100.0) if prev else 0.0
-        crypto = "/" in sym
-        price_r = round(last, 6 if (last < 1.0 and crypto) else (4 if crypto else 2))
-        items.append(
-            {
-                "symbol": sym.upper(),
-                "price": price_r,
-                "change_pct": round(float(chg), 2),
-            }
-        )
-    return {"items": items}
-
-
 @app.get("/trader/status")
 async def trader_status() -> dict[str, Any]:
     async with state.lock:
@@ -1204,6 +1604,25 @@ async def trader_activity() -> dict[str, Any]:
     return {
         "poll_interval_sec": float(settings.poll_interval_sec),
         "events": events,
+    }
+
+
+@app.get("/trader/activity/history")
+async def trader_activity_history(
+    limit: int = Query(default=120, ge=1, le=500),
+) -> dict[str, Any]:
+    """Durable loop samples from Supabase (with in-process fallback). Newest first."""
+    async with state.lock:
+        uid = state.user_id
+        mode_ui = state.paper_or_live
+    events, src = fetch_trader_activity_events(settings, uid, mode_ui, limit)
+    for e in events:
+        e.pop("_source", None)
+    return {
+        "poll_interval_sec": float(settings.poll_interval_sec),
+        "paper_or_live": mode_ui,
+        "events": events,
+        "storage": src,
     }
 
 
@@ -1329,7 +1748,45 @@ async def portfolio_history(
         mode = state.paper_or_live
     eff, _ = await _effective_mode()
     use = eff if mode == "live" else "paper"
-    return broker_mod.get_portfolio_history(brokers, use, period=p, timeframe=tf)
+    out = broker_mod.get_portfolio_history(brokers, use, period=p, timeframe=tf)
+    acct = broker_mod.get_account(brokers, use)
+    st_acct = str(acct.get("status") or "")
+    cur_eq = broker_mod.account_equity_usd(acct) if st_acct not in ("disconnected", "error") else 0.0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    acct_ok = st_acct not in ("disconnected", "error")
+
+    if out.get("status") != "ok":
+        if acct_ok:
+            return {
+                "status": "ok",
+                "paper_or_live": use,
+                "period": p,
+                "detail": out.get("detail"),
+                "timestamps": [now_iso],
+                "equity": [cur_eq],
+                "profit_loss": [0.0],
+                "profit_loss_pct": [0.0],
+            }
+        return out
+
+    eq_series = out.get("equity") or []
+    if not eq_series and acct_ok:
+        out["equity"] = [cur_eq]
+        out["timestamps"] = [now_iso]
+        out["profit_loss"] = [0.0]
+        out["profit_loss_pct"] = [0.0]
+    elif (
+        eq_series
+        and acct_ok
+        and cur_eq > 1e-6
+        and all(abs(float(x)) < 1e-9 for x in eq_series)
+    ):
+        # Alpaca occasionally returns an all-zero curve while /account equity is valid.
+        out["equity"] = [cur_eq]
+        out["timestamps"] = [now_iso]
+        out["profit_loss"] = [0.0]
+        out["profit_loss_pct"] = [0.0]
+    return out
 
 
 @app.post("/dashboard/chat")
@@ -1366,7 +1823,12 @@ async def build_public_settings() -> dict[str, Any]:
         str(settings.alpaca_live_key or "").strip()
         and str(settings.alpaca_live_secret or "").strip()
     )
+    has_paper_keys = bool(
+        str(settings.alpaca_paper_key or "").strip()
+        and str(settings.alpaca_paper_secret or "").strip()
+    )
     base["live_eligible"] = has_live_keys
+    base["paper_keys_configured"] = has_paper_keys
     base["live_paper_gate_skipped"] = True
     base["live_threshold"] = {
         "min_win_rate": settings.min_win_rate_live,
@@ -1380,6 +1842,33 @@ async def build_public_settings() -> dict[str, Any]:
         "interval_sec": float(settings.ai_learning_interval_sec),
         "last_suggestion": public_learning_summary(sug),
     }
+    # Risk knobs the Settings UI controls live at runtime via POST /settings.
+    base["risk_controls"] = {
+        "kill_switch_max_daily_dd": float(settings.kill_switch_max_daily_dd),
+        "kill_switch_max_loss_streak": int(settings.kill_switch_max_loss_streak),
+        "kill_switch_skip_daily_dd_under_usd": float(
+            settings.kill_switch_skip_daily_dd_under_usd
+        ),
+        "max_open_positions": int(settings.max_open_positions),
+        "max_correlation_bucket_pct": float(settings.max_correlation_bucket_pct),
+        "max_position_hold_sec": float(settings.max_position_hold_sec),
+        "max_asset_exposure_pct": float(settings.max_asset_exposure_pct),
+    }
+    base["live_scale_advisory"] = paper_scale_readiness(settings, uid)
+    base["strategy_edge_paper"] = strategy_edge_snapshot(
+        settings, uid, paper_or_live="paper"
+    )
+    base["paper_live_parity"] = paper_live_parity_snapshot(
+        settings,
+        ui_paper_or_live=str(base.get("paper_or_live") or "paper"),
+        risk_pct=float(base.get("risk_pct") or 0.0),
+    )
+    base["runtime_subsystems"] = {
+        "ml_enabled": bool(settings.ml_enabled),
+        "qengine_enabled": bool(settings.qengine_enabled),
+        "bandit_enabled": bool(settings.bandit_enabled),
+        "ai_learning_enabled_runtime": bool(base.get("ai_learning_enabled")),
+    }
     return base
 
 
@@ -1390,6 +1879,15 @@ async def get_settings_route() -> dict[str, Any]:
 
 @app.post("/settings")
 async def patch_settings(body: SettingsPatch) -> dict[str, Any]:
+    alpaca_touched = any(
+        getattr(body, k) is not None
+        for k in (
+            "alpaca_paper_key",
+            "alpaca_paper_secret",
+            "alpaca_live_key",
+            "alpaca_live_secret",
+        )
+    )
     async with state.lock:
         if body.auto_trade is not None:
             state.auto_trade = body.auto_trade
@@ -1412,6 +1910,8 @@ async def patch_settings(body: SettingsPatch) -> dict[str, Any]:
                 state.ai_learning_runtime = hydrate_runtime_from_db(settings, state.user_id)
             else:
                 state.ai_learning_runtime = {}
+        if body.auto_sell_scanner_signal is not None:
+            state.auto_sell_scanner_signal = bool(body.auto_sell_scanner_signal)
         if body.strategy_engine is not None:
             merged = dict(state.strategy_engine)
             inc = body.strategy_engine
@@ -1424,7 +1924,44 @@ async def patch_settings(body: SettingsPatch) -> dict[str, Any]:
                 else:
                     merged[k] = v
             state.strategy_engine = _merge_strategy_engine(merged)
-        _persist_state()
+        if body.risk_controls is not None:
+            rc = body.risk_controls
+            # Mutate the live Pydantic Settings instance — every reader
+            # (kill_switch, portfolio gate, trailing-stop loop) re-reads on
+            # each tick, so changes take effect on the next cycle.
+            if rc.kill_switch_max_daily_dd is not None:
+                settings.kill_switch_max_daily_dd = float(rc.kill_switch_max_daily_dd)
+            if rc.kill_switch_max_loss_streak is not None:
+                settings.kill_switch_max_loss_streak = int(rc.kill_switch_max_loss_streak)
+            if rc.kill_switch_skip_daily_dd_under_usd is not None:
+                settings.kill_switch_skip_daily_dd_under_usd = float(
+                    rc.kill_switch_skip_daily_dd_under_usd
+                )
+            if rc.max_open_positions is not None:
+                settings.max_open_positions = int(rc.max_open_positions)
+            if rc.max_correlation_bucket_pct is not None:
+                settings.max_correlation_bucket_pct = float(rc.max_correlation_bucket_pct)
+            if rc.max_position_hold_sec is not None:
+                settings.max_position_hold_sec = float(rc.max_position_hold_sec)
+            if rc.max_asset_exposure_pct is not None:
+                settings.max_asset_exposure_pct = float(rc.max_asset_exposure_pct)
+        if body.day_trading is not None:
+            state.day_trading = bool(body.day_trading)
+            apply_day_trading_style(settings, day_trading=state.day_trading)
+
+        if body.alpaca_paper_key is not None:
+            settings.alpaca_paper_key = body.alpaca_paper_key.strip()
+        if body.alpaca_paper_secret is not None:
+            settings.alpaca_paper_secret = body.alpaca_paper_secret.strip()
+        if body.alpaca_live_key is not None:
+            settings.alpaca_live_key = body.alpaca_live_key.strip()
+        if body.alpaca_live_secret is not None:
+            settings.alpaca_live_secret = body.alpaca_live_secret.strip()
+
+        if alpaca_touched:
+            _refresh_brokers()
+
+        _persist_state(include_alpaca_keys=alpaca_touched)
     return await build_public_settings()
 
 
@@ -1446,8 +1983,94 @@ async def strategy_engine_evaluate_route(symbol: str | None = None) -> dict[str,
     acct = broker_mod.get_account(brokers, use)
     equity = float(acct.get("equity", 0) or 0)
     er = _strategy_engine_eval_sync(sym, use, se_cfg, equity, risk)
-    out = engine_result_to_dict(er)
-    return out if out else {}
+    out: dict[str, Any] = engine_result_to_dict(er) or {}
+    out.setdefault("symbol", sym)
+    extras = _evaluate_brain_extras(sym, use)
+    if extras:
+        out["brain"] = extras
+    return out
+
+
+def _evaluate_brain_extras(symbol: str, mode: str) -> dict[str, Any] | None:
+    """Single-symbol snapshot of hybrid gates + ML probability used by the StrategyPanel.
+
+    Returns hybrid_strategy meta (mtf_ok, regime, hybrid probability) plus the XGB
+    direction probability when the model is available. Best-effort: any failure
+    yields a partial dict instead of raising so the UI degrades gracefully.
+    """
+    try:
+        tf = TimeFrame(5, TimeFrameUnit.Minute)
+        df = fetch_bars_dataframe(symbol, mode, tf, settings=settings, lookback_days=14)
+    except Exception:
+        df = None
+    if df is None or getattr(df, "empty", True) or len(df) < 60:
+        return None
+
+    extras: dict[str, Any] = {}
+    try:
+        import numpy as _np
+
+        closes = df["close"].astype(float).to_numpy()
+        highs = df["high"].astype(float).to_numpy()
+        lows = df["low"].astype(float).to_numpy()
+        hyb = hybrid_strategy(closes, highs, lows)
+        meta = hyb.meta or {}
+        extras.update(
+            {
+                "hybrid_signal": hyb.signal,
+                "hybrid_probability": meta.get("probability"),
+                "mtf_ok": meta.get("mtf_ok"),
+                "regime": meta.get("regime"),
+                "regime_atr_pct": meta.get("regime_atr_pct"),
+                "ma_slope": meta.get("ma_slope"),
+                "downgraded_to_hold": meta.get("downgraded_to_hold"),
+                "trend": meta.get("trend"),
+                "rsi": meta.get("rsi"),
+                "fib_proximity": meta.get("fib_proximity"),
+                "standard_signal": meta.get("standard"),
+                "fibonacci_signal": meta.get("fibonacci"),
+            }
+        )
+        _ = _np  # keep import used even when ML branch fails
+    except Exception:
+        pass
+
+    try:
+        from mtf_stack import apply_5m_to_score, compute_mtf_score
+
+        mtf_base = compute_mtf_score(symbol, mode, settings)
+        mtf_full = apply_5m_to_score(mtf_base, df["close"].astype(float).to_numpy())
+        extras["mtf_stack"] = mtf_full
+        extras["mtf_score"] = int(mtf_full.get("score") or 0)
+    except Exception:
+        pass
+
+    try:
+        from indicators import compute_indicators
+        from market_regime import detect_regime as _detect_regime
+        from ml_model import build_feature_vector, get_xgb_model
+
+        ind_snap = compute_indicators(df)
+        reg = _detect_regime(df)
+        regime_label = str(reg.get("regime") or "RANGING")
+        X = build_feature_vector(
+            df,
+            fib_prox=float(extras.get("fib_proximity") or 0.0),
+            near_fib=False,
+            regime=regime_label,
+            session="OFF",
+            ind=ind_snap,
+        )
+        xgb = get_xgb_model(settings)
+        if X is not None and xgb.is_available:
+            r = xgb.predict_row(X)
+            extras["ml_prob_up"] = round(float(r.prob_up), 4)
+            extras["ml_direction"] = int(r.direction)
+            extras["ml_confidence"] = round(float(r.confidence), 2)
+    except Exception:
+        pass
+
+    return extras or None
 
 
 @app.get("/strategy-engine/indicators")
@@ -1467,6 +2090,28 @@ def strategy_engine_backtest_route(body: StrategyEngineBacktestBody) -> dict[str
     if df is None or getattr(df, "empty", True):
         return {"error": "no_bars", "trades": 0, "win_rate": None}
     return run_simple_backtest(df, keys)
+
+
+@app.get("/ml/drift")
+def ml_drift_route() -> dict[str, Any]:
+    """Live ML drift snapshot used by the StrategyPanel and ops dashboards."""
+    try:
+        from ml_drift import get_drift_monitor
+
+        return get_drift_monitor(settings).snapshot()
+    except Exception as ex:
+        return {"error": str(ex)}
+
+
+@app.get("/bandit")
+def bandit_route() -> dict[str, Any]:
+    """Thompson-sampling bandit state per (regime, strategy) arm."""
+    try:
+        from qengine.bandit import get_bandit
+
+        return get_bandit(settings).snapshot()
+    except Exception as ex:
+        return {"error": str(ex)}
 
 
 @app.get("/qengine/backtest-report")
@@ -1554,12 +2199,16 @@ async def manual_trade_bracket(body: BracketTradeBody) -> dict[str, Any]:
             None,
             "submitted",
             str(o.get("id")) if isinstance(o, dict) and o.get("id") else None,
-            decision={
-                "source": "manual_bracket",
-                "take_profit_limit": body.take_profit_limit,
-                "stop_loss_stop": body.stop_loss_stop,
-                "stop_loss_limit": body.stop_loss_limit,
-            },
+            decision=build_decision(
+                side="BUY",
+                entry_reason="manual_bracket",
+                extra={
+                    "take_profit_limit": body.take_profit_limit,
+                    "stop_loss_stop": body.stop_loss_stop,
+                    "stop_loss_limit": body.stop_loss_limit,
+                    "strategy": body.strategy,
+                },
+            ),
         )
         return {"order": o, "mode": use}
     except ValueError as ex:
@@ -1576,28 +2225,121 @@ async def manual_trade(body: TradeBody) -> dict[str, Any]:
     use = eff if mode == "live" else "paper"
     sym = body.symbol.upper()
     try:
+        avg_entry: float | None = None
+        pos_qty_signed: float | None = None
+        if body.side.upper() == "SELL":
+            for p in broker_mod.get_positions(brokers, use):
+                if str(p.get("symbol") or "").upper() == sym:
+                    try:
+                        avg_entry = float(p.get("avg_entry_price") or 0)
+                    except Exception:
+                        avg_entry = None
+                    if avg_entry is not None and avg_entry <= 0:
+                        avg_entry = None
+                    try:
+                        pos_qty_signed = float(p.get("qty") or 0)
+                    except Exception:
+                        pos_qty_signed = None
+                    break
+
         if body.side.upper() == "BUY":
             o = broker_mod.place_market_order(brokers, use, sym, "BUY", body.qty)
         else:
             o = broker_mod.close_position(brokers, use, sym) or broker_mod.place_market_order(
                 brokers, use, sym, "SELL", body.qty
             )
+        manual_side = body.side.upper()
+        oid = str(o.get("id")) if isinstance(o, dict) and o.get("id") else ""
+        snap = broker_mod.poll_order_fill(brokers, use, oid) if oid else {}
+        fill_px = snap.get("filled_avg_price")
+        fill_qty: float | None = snap.get("filled_qty")
+        try:
+            trade_qty = float(fill_qty) if fill_qty is not None else float(body.qty)
+        except Exception:
+            trade_qty = float(body.qty)
+        if trade_qty <= 0 and pos_qty_signed is not None:
+            trade_qty = abs(float(pos_qty_signed))
+
+        pnl: float | None = None
+        if manual_side == "SELL" and fill_px is not None and avg_entry is not None and trade_qty > 0:
+            if pos_qty_signed is not None and pos_qty_signed < 0:
+                pnl = (avg_entry - float(fill_px)) * trade_qty
+            else:
+                pnl = (float(fill_px) - avg_entry) * trade_qty
+
+        trade_price = float(fill_px) if fill_px is not None else None
+        final_status = str(snap.get("status") or "").lower()
+        row_status = "filled" if final_status == "filled" else str(o.get("status") or "submitted")
+
+        manual_dec = (
+            build_decision(
+                side="BUY",
+                entry_reason="manual_market",
+                extra={
+                    "strategy": body.strategy,
+                    "fill_price": trade_price,
+                    "order_status": snap.get("status"),
+                },
+            )
+            if manual_side == "BUY"
+            else build_decision(
+                side="SELL",
+                exit_reason="manual",
+                extra={
+                    "strategy": body.strategy,
+                    "avg_entry_price": avg_entry,
+                    "fill_price": trade_price,
+                    "order_status": snap.get("status"),
+                },
+            )
+        )
         insert_trade(
             settings,
             state.user_id,
             body.strategy,
             use,
-            body.side.upper(),
+            manual_side,
             sym,
-            body.qty,
-            None,
-            None,
-            "submitted",
-            str(o.get("id")) if isinstance(o, dict) and o.get("id") else None,
+            trade_qty,
+            trade_price,
+            pnl,
+            row_status,
+            oid or None,
+            decision=manual_dec,
         )
+        if manual_side == "SELL":
+            async with state.lock:
+                _strip_trails_for_broker_symbol(state, sym)
         return {"order": o, "mode": use}
     except Exception as ex:
         raise HTTPException(status_code=400, detail=str(ex)) from ex
+
+
+@app.post("/trade/scanner-exit")
+async def trade_scanner_exit() -> dict[str, Any]:
+    """Run one scanner pass and close longs whose ranked row signals SELL."""
+    async with state.lock:
+        mode_ui = state.paper_or_live
+        uid = state.user_id
+    eff, _ = await _effective_mode()
+    use = eff if mode_ui == "live" else "paper"
+    learn_snap = _learning_for_scan()
+
+    def _work() -> dict[str, Any]:
+        return run_scanner_signal_exits_http(
+            settings=settings,
+            brokers=brokers,
+            mode=use,
+            uid=uid,
+            state=state,
+            learning=learn_snap,
+        )
+
+    loop = asyncio.get_running_loop()
+    try:
+        return await loop.run_in_executor(None, _work)
+    except Exception as ex:
+        raise HTTPException(status_code=500, detail=str(ex)) from ex
 
 
 @app.get("/performance")
@@ -1670,6 +2412,134 @@ async def performance_analytics(
     }
 
 
+@app.get("/performance/insights")
+async def performance_insights(
+    days: int = Query(14, ge=1, le=90),
+    slippage_days: int = Query(7, ge=1, le=90),
+) -> dict[str, Any]:
+    """Bundled edge, slippage, parity, and regime for the Dashboard insights card."""
+    import pandas as pd
+
+    from market_regime import detect_regime
+
+    async with state.lock:
+        uid = state.user_id
+        sym = state.default_symbol
+        mode_ui = state.paper_or_live
+        risk = state.risk_pct
+    eff, _ = await _effective_mode()
+    use = eff if mode_ui == "live" else "paper"
+    edge_paper = strategy_edge_snapshot(settings, uid, paper_or_live="paper")
+    edge_live = strategy_edge_snapshot(settings, uid, paper_or_live="live")
+    slip = slippage_summary(
+        settings,
+        uid,
+        use,
+        days=int(slippage_days),
+        limit=800,
+    )
+    parity = paper_live_parity_snapshot(
+        settings,
+        ui_paper_or_live=str(mode_ui),
+        risk_pct=float(risk),
+    )
+    o, h, l, c = bars_for_symbol(sym, use, settings, limit_days=min(14, int(days)))
+    if c.size >= 25:
+        df = pd.DataFrame({"open": o, "high": h, "low": l, "close": c})
+        regime_block: dict[str, Any] = {
+            **detect_regime(df),
+            "symbol": sym,
+            "broker_mode": use,
+        }
+    else:
+        regime_block = {
+            "regime": "RANGING",
+            "atr_pct": 0.0,
+            "ma_slope": 0.0,
+            "symbol": sym,
+            "broker_mode": use,
+            "note": "insufficient_bars",
+        }
+    return {
+        "user_id": uid,
+        "broker_mode": use,
+        "strategy_edge_paper": edge_paper,
+        "strategy_edge_live": edge_live,
+        "slippage": slip,
+        "paper_live_parity": parity,
+        "regime": regime_block,
+        "date": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/performance/by-exit-reason")
+async def performance_by_exit_reason(
+    limit: int = Query(600, ge=50, le=2000, description="Max trades scanned"),
+    days: int | None = Query(
+        None,
+        ge=1,
+        le=366,
+        description="If set, only trades in the last N calendar days (UTC). Ignored if since/until set.",
+    ),
+    since: str | None = Query(None, description="ISO-8601 UTC start (inclusive)"),
+    until: str | None = Query(None, description="ISO-8601 UTC end (inclusive)"),
+) -> dict[str, Any]:
+    """PnL attribution by structured `decision_json.exit_reason` (counter_signal,
+    trail_stop, time_stop, kill_switch, bracket_tp/sl, manual). Powers the
+    Dashboard donut so the user can see where PnL actually comes from."""
+    async with state.lock:
+        uid = state.user_id
+        mode_ui = state.paper_or_live
+    eff, _ = await _effective_mode()
+    use = eff if mode_ui == "live" else "paper"
+    since_dt: datetime | None = None
+    until_dt: datetime | None = None
+    if since:
+        try:
+            since_dt = datetime.fromisoformat(since.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"invalid since: {e}") from e
+    if until:
+        try:
+            until_dt = datetime.fromisoformat(until.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"invalid until: {e}") from e
+    if since_dt is None and until_dt is None and days is not None:
+        since_dt = datetime.now(timezone.utc) - timedelta(days=int(days))
+    payload = pnl_attribution_by_exit_reason(
+        settings,
+        uid,
+        use,
+        limit=limit,
+        since_utc=since_dt,
+        until_utc=until_dt,
+    )
+    payload["broker_mode"] = use
+    payload["date"] = datetime.now(timezone.utc).isoformat()
+    return payload
+
+
+@app.get("/performance/slippage")
+async def performance_slippage(
+    days: int = Query(7, ge=1, le=90, description="Window of recent trades to average over (UTC days)"),
+    limit: int = Query(800, ge=50, le=2000, description="Max trades to scan in the window"),
+) -> dict[str, Any]:
+    """Average bps of slippage vs decision-time price for filled trades.
+
+    Powers the Dashboard execution-quality strip so a regression in fill cost
+    is visible the same day it shows up.
+    """
+    async with state.lock:
+        uid = state.user_id
+        mode_ui = state.paper_or_live
+    eff, _ = await _effective_mode()
+    use = eff if mode_ui == "live" else "paper"
+    payload = slippage_summary(settings, uid, use, days=days, limit=limit)
+    payload["broker_mode"] = use
+    payload["date"] = datetime.now(timezone.utc).isoformat()
+    return payload
+
+
 @app.get("/trades")
 async def trades(
     strategy: str | None = None,
@@ -1711,95 +2581,6 @@ def _resolved_broker_mode() -> str:
     return "live"
 
 
-@app.get("/opportunities")
-def get_opportunities() -> list[dict[str, Any]]:
-    mode = _resolved_broker_mode()
-    return scan_opportunities(
-        mode,
-        settings,
-        state.user_id,
-        learning=_learning_for_scan(),
-    )
-
-
-@app.get("/opportunities/top")
-def get_opportunities_top() -> list[dict[str, Any]]:
-    mode = _resolved_broker_mode()
-    return top_opportunities(
-        mode,
-        settings,
-        state.user_id,
-        n=settings.scanner_top_n,
-        learning=_learning_for_scan(),
-    )
-
-
-@app.get("/ml-opportunities")
-def get_ml_opportunities() -> list[dict[str, Any]]:
-    """Ranked scan including ML fields (same pipeline as /opportunities when ML_ENABLED)."""
-    mode = _resolved_broker_mode()
-    return scan_opportunities(
-        mode,
-        settings,
-        state.user_id,
-        learning=_learning_for_scan(),
-    )
-
-
-@app.post("/ml-retrain")
-def post_ml_retrain(train_lstm: bool = False) -> dict[str, Any]:
-    """Trigger XGBoost (+ optional LSTM) retrain from latest bars and labeled samples."""
-    from data_manager import run_ml_retrain
-
-    mode = _resolved_broker_mode()
-    uid = state.user_id
-    return run_ml_retrain(
-        settings,
-        paper_or_live=mode,
-        train_lstm=train_lstm or bool(settings.ml_use_lstm),
-        user_id=uid,
-    )
-
-
-@app.get("/ai-assets")
-def get_ai_assets() -> dict[str, Any]:
-    """Ranked watchlist with combined AI/ML/Fib scores for the mobile asset picker."""
-    mode = _resolved_broker_mode()
-    sel = normalize_selection_maps(getattr(state, "ai_asset_selection", {}))
-    full = fetch_tradable_universe_symbols(settings, mode)
-    if not full:
-        full = list(settings.scan_assets_list())
-    universe = resolve_dashboard_universe(settings, sel, full)
-    scan_subset = scan_targets_for_ai_ranking(settings, sel, universe)
-    assets = run_ai_asset_ranking(
-        mode,
-        settings,
-        state.user_id,
-        assets=universe,
-        scan_only=scan_subset,
-        selection=sel,
-        learning=_learning_for_scan(),
-    )
-    pw_list = load_watchsymbol_strings() if sel.get("penny_stock_mode") else []
-    return {
-        "assets": assets,
-        "universe": universe,
-        "top_n": settings.scanner_top_n,
-        "selection": sel,
-        "penny_stock_mode": bool(sel.get("penny_stock_mode")),
-        "penny_watchlist_empty": bool(sel.get("penny_stock_mode")) and len(pw_list) == 0,
-        "penny_watchlist_count": len(pw_list),
-        "scored_symbols": scan_subset,
-        "scored_symbols_count": len(scan_subset),
-        "ai_assets_scan_max": settings.ai_assets_scan_max,
-    }
-
-
-@app.get("/selected-assets")
-def get_selected_assets_route() -> dict[str, Any]:
-    return normalize_selection_maps(getattr(state, "ai_asset_selection", {}))
-
-
 @app.post("/selected-assets")
 async def post_selected_assets(body: SelectedAssetsBody) -> dict[str, Any]:
     async with state.lock:
@@ -1816,14 +2597,6 @@ async def post_selected_assets(body: SelectedAssetsBody) -> dict[str, Any]:
         )
         _persist_state()
     return await build_public_settings()
-
-
-@app.get("/penny-watchlist")
-def get_penny_watchlist_route() -> dict[str, Any]:
-    data = load_watchlist_json()
-    if not data:
-        return {"pennyWatchlist": [], "updated_at": None, "meta": None}
-    return data
 
 
 @app.post("/penny-watchlist/scan")
@@ -1845,67 +2618,6 @@ async def post_penny_watchlist_scan() -> dict[str, Any]:
         "exclusion_samples": result.exclusion_samples,
         "watchlist": snap,
     }
-
-
-@app.get("/asset-ai-snapshots")
-def get_asset_ai_snapshots_route() -> dict[str, Any]:
-    """Last persisted ranking from the trading loop (Supabase or memory)."""
-    mode = _resolved_broker_mode()
-    return {
-        "items": fetch_asset_ai_snapshots(settings, state.user_id, paper_or_live=mode, limit=80),
-    }
-
-
-@app.get("/regime")
-def get_regime(symbol: str | None = None) -> dict[str, Any]:
-    sym = (symbol or state.default_symbol).strip()
-    if not sym:
-        raise HTTPException(status_code=400, detail="symbol required")
-    mode = _resolved_broker_mode()
-    df = fetch_bars_dataframe(
-        sym,
-        mode,
-        TimeFrame(5, TimeFrameUnit.Minute),
-        settings=settings,
-        lookback_days=14,
-    )
-    if df is None or len(df) < 40:
-        raise HTTPException(status_code=400, detail="Insufficient bars for regime")
-    return detect_regime(df)
-
-
-@app.get("/ai-learning-suggestions")
-def ai_learning_suggestions_route() -> dict[str, Any]:
-    uid = state.user_id
-    row = fetch_latest_ai_learning_suggestion(settings, uid)
-    active = _learning_for_scan()
-    return {
-        "latest": public_learning_summary(row),
-        "runtime_nudges": active if active is not None else {},
-    }
-
-
-@app.get("/strategy-performance")
-def get_strategy_performance() -> dict[str, Any]:
-    uid = state.user_id
-    learn = _learning_for_scan()
-    bm = _resolved_broker_mode()
-    weights = strategy_weight_map(settings, uid, learning=learn, paper_or_live=bm)
-    keys = ("standard", "fibonacci", "hybrid", "combined", "AI_SCANNER", "AI_ML_HYBRID")
-    strategies: list[dict[str, Any]] = []
-    for key in keys:
-        m = metrics_for_strategy(settings, uid, key, paper_or_live=bm)
-        w = weights.get(key)
-        if w is None and key == "combined":
-            w = (weights.get("standard", 1.0) + weights.get("fibonacci", 1.0)) / 2
-        strategies.append(
-            {
-                "strategy": key,
-                "metrics": m,
-                "optimizer_weight": w,
-            }
-        )
-    return {"strategies": strategies, "weights": weights}
 
 
 @app.post("/toggle-strategy")
@@ -1930,10 +2642,3 @@ async def toggle_strategy_route(body: ToggleStrategyNameBody) -> dict[str, Any]:
         state.strategies[sk] = body.enabled
         _persist_state()
     return await build_public_settings()
-
-
-@app.post("/users/bootstrap")
-def bootstrap_user() -> dict[str, str]:
-    """Optional: create default user id for mobile — returns new id to store on device."""
-    new_id = str(uuid.uuid4())
-    return {"user_id": new_id}

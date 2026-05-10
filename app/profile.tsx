@@ -2,7 +2,6 @@ import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -12,10 +11,13 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { ApiErrorBody } from '@/components/api/ApiErrorPanel';
+import { ApiInlineLoading } from '@/components/api/ApiLoadingLayout';
+import { API_SHORT_HINT } from '@/components/api/connectionCopy';
 import { formatApiError, getApiBaseUrl, getProfileStats } from '@/lib/api';
-import { useFocusRefresh, useRefreshOnAppActive } from '@/lib/sync-hooks';
+import { useFocusRefresh, useRefreshOnAppActive, useStaleRequestGuard } from '@/lib/sync-hooks';
 import { useTradingTheme } from '@/lib/theme-context';
-import { TradingRadii, type TradingPalette } from '@/lib/trading-theme';
+import { TradingRadii, TradingSpacing, type TradingPalette } from '@/lib/trading-theme';
 import type { ProfileStatsResponse } from '@/lib/types';
 
 function fmtMoney(n: number | null | undefined): string {
@@ -38,19 +40,24 @@ export default function ProfileScreen() {
   const [data, setData] = useState<ProfileStatsResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const staleGuard = useStaleRequestGuard();
 
   const load = useCallback(async () => {
+    const isCurrent = staleGuard();
     setError(null);
     try {
       const s = await getProfileStats();
+      if (!isCurrent()) return;
       setData(s);
     } catch (e) {
+      if (!isCurrent()) return;
       setData(null);
       setError(formatApiError(e));
     } finally {
+      if (!isCurrent()) return;
       setRefreshing(false);
     }
-  }, []);
+  }, [staleGuard]);
 
   useFocusRefresh(load);
   useRefreshOnAppActive(load);
@@ -77,10 +84,7 @@ export default function ProfileScreen() {
       </View>
 
       {!data && !error ? (
-        <View style={styles.center}>
-          <ActivityIndicator color={colors.inverseBg} />
-          <Text style={styles.muted}>{getApiBaseUrl()}</Text>
-        </View>
+        <ApiInlineLoading message="Loading profile…" showApiUrl />
       ) : error ? (
         <ScrollView
           contentContainerStyle={styles.scroll}
@@ -89,7 +93,17 @@ export default function ProfileScreen() {
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.inverseBg} />
           }>
-          <Text style={styles.err}>{error}</Text>
+          <ApiErrorBody
+            contextTitle="Profile"
+            userMessage={API_SHORT_HINT}
+            technicalDetail={error}
+            onRetry={() => {
+              setRefreshing(true);
+              void load();
+            }}
+            apiBaseUrl={getApiBaseUrl()}
+            paddingBottom={0}
+          />
         </ScrollView>
       ) : (
         <ScrollView
@@ -265,7 +279,13 @@ function createStyles(c: TradingPalette) {
       borderBottomWidth: StyleSheet.hairlineWidth,
       borderBottomColor: c.border,
     },
-    backBtn: { padding: 8, width: 40 },
+    backBtn: {
+      minWidth: TradingSpacing.minTouch,
+      minHeight: TradingSpacing.minTouch,
+      padding: 8,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
     headerTitle: { fontSize: 17, fontWeight: '700', color: c.text },
     center: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 12 },
     muted: { color: c.muted, fontSize: 13 },

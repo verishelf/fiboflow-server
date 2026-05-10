@@ -14,7 +14,7 @@ export default function TabLayout() {
   return (
     <NativeTabs
       backgroundColor={colors.bg}
-      tintColor={colors.inverseBg}
+      tintColor={colors.accent}
       blurEffect={Platform.OS === 'ios' ? 'systemChromeMaterial' : undefined}
       labelStyle={{
         default: {
@@ -23,7 +23,7 @@ export default function TabLayout() {
           fontWeight: '600',
         },
         selected: {
-          color: colors.text,
+          color: colors.accent,
           fontSize: 10,
           fontWeight: '600',
         },

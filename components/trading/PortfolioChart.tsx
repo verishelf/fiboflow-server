@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PanResponder, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Line, Path, Polyline } from 'react-native-svg';
 
+import { formatAppDateTime } from '@/lib/appDateTime';
 import { useTradingTheme } from '@/lib/theme-context';
 import type { TradingPalette } from '@/lib/trading-theme';
 
@@ -233,7 +234,7 @@ export function PortfolioChart({
 
 function fmtShort(d: Date): string {
   if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return formatAppDateTime(d);
 }
 
 /** Axis / legend: six figures and up → compact thousands (e.g. 100k, 123.5k). */

@@ -1,6 +1,6 @@
 /**
- * Cal-style palettes: light (white canvas) and dark (near-black canvas).
- * Profit/loss use accent greens and reds in both modes.
+ * Cal-style light; dark mode: Crypto.com–inspired navy surfaces and saturated blue accents
+ * (aesthetic reference only — not affiliated). P/L greens/reds stay distinct from primary blue.
  */
 
 export const lightTradingColors = {
@@ -17,32 +17,34 @@ export const lightTradingColors = {
   inverseText: '#FFFFFF',
   accent: '#000000',
   accent2: '#000000',
-  positive: '#0A0A0A',
-  negative: '#737373',
-  warning: '#525252',
+  /** Signed semantics / icons — green/red for WCAG legibility, not color-only P/L. */
+  positive: '#15803d',
+  negative: '#b91c1c',
+  warning: '#a16207',
   profit: '#15803d',
   loss: '#b91c1c',
 } as const;
 
 export const darkTradingColors = {
-  bg: '#0A0A0A',
-  surface: '#141414',
-  surface2: '#1C1C1C',
-  border: '#2E2E2E',
-  borderHairline: '#242424',
-  text: '#FAFAFA',
-  textSecondary: '#C4C4C4',
-  muted: '#9CA3AF',
-  mutedLight: '#6B7280',
-  inverseBg: '#F5F5F5',
-  inverseText: '#0A0A0A',
-  accent: '#FAFAFA',
-  accent2: '#E5E5E5',
-  positive: '#E5E5E5',
-  negative: '#9CA3AF',
-  warning: '#A3A3A3',
-  profit: '#4ade80',
-  loss: '#f87171',
+  bg: '#0B0E14',
+  surface: '#121A26',
+  surface2: '#1A2433',
+  border: '#2A3545',
+  borderHairline: '#1F2836',
+  text: '#F4F6F9',
+  textSecondary: '#8B9CB3',
+  muted: '#62708A',
+  mutedLight: '#4F5C72',
+  /** Primary blue: CTAs, selected tabs, notifications */
+  inverseBg: '#1199FA',
+  inverseText: '#0B0E14',
+  accent: '#1199FA',
+  accent2: '#5EB1FF',
+  positive: '#30D158',
+  negative: '#FF5757',
+  warning: '#F0B429',
+  profit: '#30D158',
+  loss: '#FF5757',
 } as const;
 
 export type TradingPalette = {
@@ -74,3 +76,38 @@ export const TradingRadii = {
   pill: 999,
   input: 12,
 };
+
+/** 4px grid; use for padding/margins on trading screens. */
+export const TradingSpacing = {
+  xxs: 4,
+  xs: 8,
+  sm: 12,
+  md: 16,
+  lg: 20,
+  xl: 24,
+  xxl: 32,
+  /** Minimum touch target (iOS HIG / Material). */
+  minTouch: 44,
+} as const;
+
+/**
+ * Type scale in px — pair with `allowFontScaling` on dense tables where needed.
+ * @see Text default uses React Native; map these in StyleSheet when matching Dashboard cards.
+ */
+export const TradingType = {
+  /** Screen titles */
+  title: 22,
+  titleLine: 28,
+  /** Section headers */
+  section: 15,
+  sectionLine: 20,
+  /** Body / rows */
+  body: 15,
+  bodyLine: 22,
+  /** Muted / captions */
+  caption: 13,
+  captionLine: 18,
+  /** Large equity / stats */
+  stat: 28,
+  statLine: 34,
+} as const;

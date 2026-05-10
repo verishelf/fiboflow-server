@@ -74,7 +74,7 @@ create table if not exists public.performance_metrics (
 create table if not exists public.trading_settings (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null unique references public.users (id) on delete cascade,
-  auto_trade boolean default false,
+  auto_trade boolean default true,
   risk_pct numeric default 0.01,
   strategies jsonb default '{"standard": true, "fibonacci": true, "hybrid": false, "ai_scanner": true}'::jsonb,
   paper_or_live text default 'paper' check (paper_or_live in ('paper', 'live')),
@@ -118,3 +118,9 @@ create index if not exists ai_learning_suggestions_user_created
 insert into public.users (id, email)
 values ('00000000-0000-0000-0000-000000000001', 'default@local')
 on conflict (id) do nothing;
+
+alter table public.trading_settings
+  add column if not exists alpaca_credentials_enc text;
+
+alter table public.trading_settings
+  add column if not exists auto_sell_scanner_signal boolean default false;

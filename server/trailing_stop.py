@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -16,6 +17,10 @@ class TrailState:
     breakeven_done: bool = False
     one_r_distance: float = 0.0
     atr: float = 0.0
+    # Unix epoch seconds when the trail was created (BUY fill time). 0 = unknown
+    # (legacy persisted state created before this field existed); time-based exits
+    # are skipped in that case to avoid retroactively flushing healthy positions.
+    entry_ts: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -27,6 +32,7 @@ class TrailState:
             "breakeven_done": self.breakeven_done,
             "one_r_distance": self.one_r_distance,
             "atr": self.atr,
+            "entry_ts": self.entry_ts,
         }
 
     @classmethod
@@ -40,10 +46,18 @@ class TrailState:
             breakeven_done=bool(d.get("breakeven_done", False)),
             one_r_distance=float(d.get("one_r_distance", 0)),
             atr=float(d.get("atr", 0)),
+            entry_ts=float(d.get("entry_ts", 0) or 0),
         )
 
 
-def init_trail(symbol: str, entry: float, qty: float, atr: float, stop_atr_mult: float = 1.5) -> TrailState:
+def init_trail(
+    symbol: str,
+    entry: float,
+    qty: float,
+    atr: float,
+    stop_atr_mult: float = 1.5,
+    entry_ts: float | None = None,
+) -> TrailState:
     one_r = max(entry * 0.012, atr * stop_atr_mult)
     initial_stop = entry - one_r
     return TrailState(
@@ -55,6 +69,7 @@ def init_trail(symbol: str, entry: float, qty: float, atr: float, stop_atr_mult:
         breakeven_done=False,
         one_r_distance=one_r,
         atr=atr,
+        entry_ts=float(entry_ts if entry_ts is not None else time.time()),
     )
 
 
@@ -71,3 +86,17 @@ def update_trail(state: TrailState, last_price: float, trail_atr_mult: float = 1
 
 def should_exit_long(last_price: float, state: TrailState) -> bool:
     return last_price <= state.stop_price
+
+
+def hold_time_exceeded(state: TrailState, now_ts: float, max_hold_sec: float) -> bool:
+    """Time-based stop: flush a stale position even if price hasn't tripped the trail.
+
+    Returns False when `max_hold_sec` is non-positive or when the trail has no
+    entry timestamp (`entry_ts == 0`, i.e. legacy persisted state) — never time-stop
+    a position we don't know the entry time of.
+    """
+    if max_hold_sec is None or max_hold_sec <= 0:
+        return False
+    if state.entry_ts <= 0:
+        return False
+    return (now_ts - state.entry_ts) >= max_hold_sec

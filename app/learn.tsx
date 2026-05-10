@@ -21,13 +21,13 @@ function Section({
   bullets?: string[];
 }) {
   return (
-    <View style={{ marginBottom: 22 }}>
+    <View style={{ marginBottom: 24 }}>
       <Text style={styles.sectionTitle}>{title}</Text>
       <Text style={styles.body}>{body}</Text>
       {bullets?.length ? (
         <View style={styles.bulletList}>
-          {bullets.map((b) => (
-            <Text key={b} style={styles.bullet}>
+          {bullets.map((b, i) => (
+            <Text key={`${title}-${i}`} style={styles.bullet}>
               • {b}
             </Text>
           ))}
@@ -53,85 +53,114 @@ export default function LearnScreen() {
           accessibilityLabel="Go back">
           <MaterialIcons name="arrow-back" size={22} color={colors.text} />
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Trading guide</Text>
+        <Text style={styles.headerTitle}>How to use Fiboflow</Text>
         <View style={styles.headerSpacer} />
       </View>
       <ScrollView
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
         showsHorizontalScrollIndicator={false}>
+        <Text style={styles.lead}>
+          Fiboflow connects to your trading server (with Alpaca). The server can watch markets and place
+          trades; this app is your control panel — balances, toggles, and history. Nothing here replaces
+          reading your broker’s rules (margin, Pattern Day Trader, etc.).
+        </Text>
+
         <Section
           styles={styles}
-          title="How Fiboflow fits together"
-          body="The dashboard pulls broker snapshots and trade history from your Alpaca-linked server. Strategy toggles, the AI scanner, and risk settings live under Strategies and Settings. The engine loop runs on the server — the app shows status and results."
+          title="Start here (first time)"
+          body="Follow these in order. You can come back to any step later."
           bullets={[
-            'Paper vs live: the server may keep orders on paper until live gates pass; the Account card shows the mode Alpaca is using.',
-            'Auto-trading only submits when enabled and your filters allow it.',
+            'Make sure the app can reach your API (see the API line on Settings). On a phone, that often means your computer’s IP and the server running on your network.',
+            'In Settings, confirm Alpaca paper keys are on the server so you see a healthy account on the Dashboard.',
+            'Leave auto-trading off until you understand the Strategies tab and risk limits.',
+            'Pick a default symbol or use the Assets tab to choose what the scanner may trade.',
+            'Turn auto-trading on only when you are ready; start with paper mode.',
           ]}
         />
+
         <Section
           styles={styles}
-          title="How BUY and SELL actually run (automation)"
-          body="The server runs one trading path per loop tick — they do not stack. Which path runs depends on Strategy engine settings and whether the AI scanner is on."
+          title="The five tabs (what each one is for)"
+          body="Use the bottom tabs in this order (left to right): Dashboard, Strategies, Trades, Assets, Settings."
           bullets={[
-            'Strategy engine with Auto-execute ON: the “automation / breakout / momentum” modules evaluate the default symbol only. Consensus BUY opens; consensus SELL closes the long. Kill switch and daily loss limits still apply.',
-            'AI scanner ON without engine auto-execute: the scanner ranks assets and places BUYs when confidence and filters pass. Classic hybrid/Fibonacci SELL signals are not used in this branch — exits are mainly trailing stops under each long (peak + ATR-style trail). Orphan longs (opened manually, before scanner, or after a restart) get a trail bootstrapped from your avg entry when possible.',
-            'Classic path: hybrid / Fibonacci / standard only run when the scanner branch is not active and the engine is not auto-trading. Then the bot follows those signals for BUY when flat and SELL when long.',
-            'Manual orders (if you use them) bypass strategy labels; automation still won’t add size while already long for the same path rules above.',
-            'Not account equity targets: nothing sells because your total equity crosses a round number like $100k. Exits are signals, trailing stops, or manual closes.',
-            'Kill switch “daily_dd”: pauses new risk if equity falls too far below today’s first server snapshot. For micro balances, KILL_SWITCH_SKIP_DAILY_DD_UNDER_USD skips that % check when equity is small (see server/.env). Loss streak and KILL_SWITCH_MAX_DAILY_DD still apply above that cap.',
+            'Dashboard — Home: account snapshot, equity chart, open positions summary, performance chips, and live activity. Pull down to refresh. Tap Guide (top) for this tutorial.',
+            'Strategies — Turn trading styles on or off, open the strategy engine (modules, backtests, evaluation), and see how signals are framed for your default symbol.',
+            'Trades — Filter closed trades by strategy and paper vs live. Tap a trade for details.',
+            'Assets — Pick which symbols are in play: whitelist, auto-trade per symbol, and (if your server uses it) penny or scanner lists.',
+            'Settings — Auto-trading master switch, risk slider, day vs swing preset, detailed risk controls, paper/live (when your broker allows), AI learning, and more.',
           ]}
         />
+
         <Section
           styles={styles}
-          title="Strategies"
-          body="Standard, Fibonacci, hybrid, and combined profiles tune how entries and exits are framed in the classic branch. AI scanner mode ranks watchlist symbols with model and regime context when that branch is active."
+          title="Paper vs live (simple)"
+          body="Paper is practice money. Live uses real money. The Account card shows what Alpaca is actually using right now — it may stay on paper until your server and broker setup allow live. Always verify in your broker’s website."
           bullets={[
-            'Use the Strategies tab to enable profiles and see how they interact.',
-            'Performance by strategy on the dashboard uses closed trades with recorded PnL (use All / 30d / 90d chips when you want a time window).',
-            'Settings → “Follow AI top confidence” keeps the default symbol aligned with the highest-confidence scanner name each cycle; pick a symbol manually to pin it and turn that off.',
+            'Use paper until you trust the behavior and your risk settings.',
+            'Switching to live in the app does not remove broker restrictions.',
           ]}
         />
+
         <Section
           styles={styles}
-          title="Risk and limits"
-          body="Position sizing, daily loss caps, and confidence floors are enforced server-side. Stops and targets are strategy-dependent; bracket orders through Alpaca are not configured in-app yet."
+          title="Auto-trading: what it really means"
+          body="When auto-trading is on, the server’s loop can submit orders when its rules pass. When it is off, the loop still runs for status and learning, but it should not open new automated positions (unless your server is configured differently — check server docs)."
           bullets={[
-            'Adjust risk appetite in Settings — changes apply on the next cycle.',
-            'Treat the risk slider as a throttle, not a guarantee of max loss.',
+            'You still need strategies and filters aligned, or nothing useful will fire.',
+            'Risk limits (Settings) apply on top of signals — they can block buys after a bad streak or big daily drawdown.',
           ]}
         />
+
         <Section
           styles={styles}
-          title="AI learning"
-          body="When enabled, periodic learning summarizes recent outcomes and can suggest parameter nudges. Models and scanner scores still follow your toggles and kill-switch rules."
+          title="One automation path at a time"
+          body="Each time the server ticks, it picks a single path for automated orders. Think of three lanes; only one lane drives the car that cycle."
           bullets={[
-            'Learning needs trade history and optional OpenAI configuration on the server.',
-            'Outcomes feed future suggestions; they do not bypass your manual off switches.',
-            'More closed trades with accurate PnL and regime tags improve suggestions; keep the server clocked to your Alpaca mode.',
+            'Lane A — Strategy engine with auto-execute: consensus from enabled engine modules on your default symbol. When this lane is active, the scanner and classic Fibonacci/standard/hybrid automation steps aside for that tick.',
+            'Lane B — AI scanner: ranks allowed symbols and may buy when confidence and filters pass. Exits are usually managed by trailing stops under each position, not classic sell signals.',
+            'Lane C — Classic strategies (standard, Fibonacci, hybrid): buy when flat, sell when long on your default symbol, when neither A nor B is driving automation.',
+            'Higher priority wins for that tick. You can use the Strategies tab to see engine evaluation without auto-execute (manual inspection mode).',
           ]}
         />
+
         <Section
           styles={styles}
-          title="Optimization, diversification, and discipline"
-          body="These practices align with how Fiboflow is built — use the tabs you already have rather than expecting silent magic."
+          title="Settings: risk and trading style"
+          body="Risk controls live on the server. The app sends changes; the next loop picks them up."
           bullets={[
-            'Review strategy performance on the dashboard (and detailed analytics when trade history is rich). If one profile keeps losing, turn it down or off on the Strategies tab.',
-            'Spread exposure: use the Assets tab whitelist and auto-trade toggles so the scanner can work ETH/USD, equities, etc., not only BTC/USD when that creeps in.',
-            'Stops and take-profit: scanner positions lean on trailing exits; engine auto-execute uses signal-based closes. For guaranteed limit/stop pairs on stocks, use broker tools or the server bracket API if you integrate it.',
-            'Backtesting: the Strategies tab can run a simple engine backtest on a symbol — use it when you change modules or risk.',
-            'Schedule a quick review: performance by strategy, live activity notes, and Settings risk caps — then adjust before major sessions.',
+            'Risk slider — broad throttle on how much risk each idea can use (not a hard max loss guarantee).',
+            'Day trading preset — one tap applies tighter intraday-style caps (shorter max hold timer, fewer open names, tighter gates). Off applies swing-style defaults (for example, max hold timer can be off). Broker rules are unchanged.',
+            'Risk controls (expand the section) — kill switch, max open positions, bucket exposure, max position hold time, and more. Edit and tap Apply.',
+            'AI learning — optional; suggests tweaks from history when the server is configured for it.',
           ]}
         />
+
         <Section
           styles={styles}
-          title="Data freshness and alerts"
-          body="The dashboard refreshes on focus and on a short interval while open. There is no push alert channel yet — watch the live activity strip and account mode when markets move."
+          title="Profile"
+          body="Open Profile from the Dashboard header (P). You’ll see longer-term stats and learning summaries when available."
         />
+
         <Section
           styles={styles}
-          title="Need help?"
-          body="Check server logs and Alpaca dashboard for rejected orders. Ensure API base URL in the app matches your running backend."
+          title="Dashboard extras"
+          body="Pull to refresh anytime. The marquee shows watchlist-style movement. The copilot button (when configured on the server) answers questions using your account context — it does not place trades."
+          bullets={[
+            'Performance chips (All / 30d / 90d) filter analytics windows when you have trade history.',
+            'If Alpaca is disconnected, fix keys on the server and refresh.',
+          ]}
+        />
+
+        <Section
+          styles={styles}
+          title="If something looks wrong"
+          body="Most issues are connection or keys."
+          bullets={[
+            'Can’t connect: confirm EXPO_PUBLIC_API_URL (or app config) points to your API, same network for device testing, and the server is running.',
+            'Orders rejected: check Alpaca dashboard and server logs; margin and halts are broker-side.',
+            'Numbers look stale: pull to refresh on Dashboard; Settings clears its cache when you save.',
+          ]}
         />
       </ScrollView>
     </SafeAreaView>
@@ -163,7 +192,13 @@ function createStyles(c: TradingPalette) {
       fontWeight: '700',
     },
     headerSpacer: { width: 44 },
-    content: { paddingHorizontal: 20, paddingTop: 16, paddingBottom: 24 },
+    content: { paddingHorizontal: 20, paddingTop: 16, paddingBottom: 32 },
+    lead: {
+      color: c.textSecondary,
+      fontSize: 15,
+      lineHeight: 22,
+      marginBottom: 20,
+    },
     sectionTitle: {
       color: c.text,
       fontSize: 18,

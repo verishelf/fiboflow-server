@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useFocusEffect } from '@react-navigation/native';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -11,8 +12,9 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { TradeCard } from '@/components/trading/TradeCard';
+import { TradeDetailModal } from '@/components/trading/TradeDetailModal';
 import { getTrades } from '@/lib/api';
-import { useFocusRefresh, useRefreshOnAppActive } from '@/lib/sync-hooks';
+import { useRefreshOnAppActive, useStaleRequestGuard } from '@/lib/sync-hooks';
 import { useTabScreenBottomPadding } from '@/lib/tab-safe-area';
 import { useTradingTheme } from '@/lib/theme-context';
 import { TradingRadii, type TradingPalette } from '@/lib/trading-theme';
@@ -63,9 +65,9 @@ function createTradesStyles(c: TradingPalette) {
       lineHeight: 16,
     },
     chipToolbar: {
-      marginTop: 8,
-      marginBottom: 4,
-      minHeight: 76,
+      marginTop: 6,
+      marginBottom: 2,
+      minHeight: 48,
       justifyContent: 'center',
       backgroundColor: c.bg,
       zIndex: 10,
@@ -73,25 +75,26 @@ function createTradesStyles(c: TradingPalette) {
     },
     chipStripScroll: {
       width: '100%',
-      minHeight: 70,
-      maxHeight: 76,
+      minHeight: 44,
+      maxHeight: 48,
     },
     chipStrip: {
       flexDirection: 'row',
       alignItems: 'center',
       flexWrap: 'nowrap',
-      paddingVertical: 8,
-      paddingRight: 4,
-      minHeight: 70,
+      paddingVertical: 4,
+      paddingRight: 2,
+      minHeight: 44,
+      gap: 4,
     },
     stripLabel: {
       flexShrink: 0,
-      fontSize: 12,
+      fontSize: 10,
       fontWeight: '700',
       color: c.textSecondary,
-      marginRight: 4,
+      marginRight: 2,
       textTransform: 'uppercase',
-      letterSpacing: 0.5,
+      letterSpacing: 0.4,
     },
     stripDivider: {
       flexShrink: 0,
@@ -104,20 +107,22 @@ function createTradesStyles(c: TradingPalette) {
     chip: {
       flexShrink: 0,
       alignSelf: 'center',
-      paddingHorizontal: 12,
-      paddingVertical: 6,
+      minHeight: 30,
+      minWidth: 32,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      justifyContent: 'center',
       borderRadius: TradingRadii.pill,
-      borderWidth: 2,
+      borderWidth: 1.5,
       borderColor: 'transparent',
       backgroundColor: c.bg,
-      marginRight: 4,
     },
     chipOn: {
       borderColor: c.inverseBg,
       backgroundColor: c.bg,
     },
     chipText: {
-      fontSize: 14,
+      fontSize: 12,
       fontWeight: '600',
       color: c.text,
       includeFontPadding: false,
@@ -138,8 +143,11 @@ export default function TradesScreen() {
   const [strat, setStrat] = useState<(typeof STRATS)[number]>('all');
   const [mode, setMode] = useState<(typeof MODES)[number]>('all');
   const [loading, setLoading] = useState(true);
+  const [detailTrade, setDetailTrade] = useState<TradeRow | null>(null);
+  const staleGuard = useStaleRequestGuard();
 
   const load = useCallback(async () => {
+    const isCurrent = staleGuard();
     setLoading(true);
     try {
       const data = await getTrades({
@@ -147,20 +155,57 @@ export default function TradesScreen() {
         paper_or_live: mode === 'all' ? undefined : mode,
         limit: 500,
       });
+      if (!isCurrent()) return;
       setItems(Array.isArray(data) ? data : []);
     } catch {
+      if (!isCurrent()) return;
       setItems([]);
     } finally {
+      if (!isCurrent()) return;
       setLoading(false);
     }
-  }, [strat, mode]);
+  }, [strat, mode, staleGuard]);
 
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  useFocusRefresh(load);
+  /**
+   * Single load trigger: `useFocusEffect` fires on focus AND whenever `load`'s identity
+   * changes (which happens when `strat` / `mode` filters change). This avoids the previous
+   * double-load on mount where `useEffect(load)` and `useFocusRefresh(load)` both fired.
+   */
+  useFocusEffect(
+    useCallback(() => {
+      void load();
+    }, [load]),
+  );
   useRefreshOnAppActive(load);
+
+  const handleTradePress = useCallback((t: TradeRow) => {
+    setDetailTrade(t);
+  }, []);
+
+  const renderTrade = useCallback(
+    ({ item }: { item: TradeRow }) => <TradeCard trade={item} onPress={handleTradePress} />,
+    [handleTradePress],
+  );
+
+  const keyExtractor = useCallback((it: TradeRow, index: number) => {
+    if (it.id != null && String(it.id).length > 0) return String(it.id);
+    const ext = it.external_id != null && String(it.external_id).length > 0 ? String(it.external_id) : '';
+    if (ext) return `ext:${ext}`;
+    return `i:${it.created_at ?? ''}:${it.symbol}:${it.side}:${it.strategy}:${it.paper_or_live}:${index}`;
+  }, []);
+
+  const listEmpty = useMemo(
+    () =>
+      loading ? (
+        <ActivityIndicator size="large" color={colors.inverseBg} style={{ marginTop: 24 }} />
+      ) : (
+        <Text style={styles.empty}>
+          No trades yet. On the Dashboard, tap Start auto-trading and keep the server running. Orders
+          appear after a signal fires (usually during market hours).
+        </Text>
+      ),
+    [loading, colors.inverseBg, styles.empty],
+  );
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -184,7 +229,11 @@ export default function TradesScreen() {
               key={s}
               activeOpacity={0.85}
               style={[styles.chip, strat === s && styles.chipOn]}
-              onPress={() => setStrat(s)}>
+              hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
+              onPress={() => setStrat(s)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: strat === s }}
+              accessibilityLabel={`Strategy filter, ${stratChipLabel(s)}`}>
               <Text style={[styles.chipText, strat === s && styles.chipTextOn]}>{stratChipLabel(s)}</Text>
             </TouchableOpacity>
           ))}
@@ -195,7 +244,11 @@ export default function TradesScreen() {
               key={m}
               activeOpacity={0.85}
               style={[styles.chip, mode === m && styles.chipOn]}
-              onPress={() => setMode(m)}>
+              hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
+              onPress={() => setMode(m)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: mode === m }}
+              accessibilityLabel={`Account mode filter, ${modeChipLabel(m)}`}>
               <Text style={[styles.chipText, mode === m && styles.chipTextOn]}>{modeChipLabel(m)}</Text>
             </TouchableOpacity>
           ))}
@@ -204,31 +257,26 @@ export default function TradesScreen() {
 
       <FlatList
         style={styles.list}
+        accessibilityLabel="Trades list"
         showsVerticalScrollIndicator={false}
         showsHorizontalScrollIndicator={false}
         data={items}
-        removeClippedSubviews={false}
-        initialNumToRender={24}
-        keyExtractor={(it, index) => {
-          if (it.id != null && String(it.id).length > 0) return String(it.id);
-          const ext = it.external_id != null && String(it.external_id).length > 0 ? String(it.external_id) : '';
-          if (ext) return `ext:${ext}`;
-          return `i:${it.created_at ?? ''}:${it.symbol}:${it.side}:${it.strategy}:${it.paper_or_live}:${index}`;
-        }}
+        initialNumToRender={10}
+        maxToRenderPerBatch={8}
+        windowSize={7}
+        updateCellsBatchingPeriod={50}
+        removeClippedSubviews
+        keyExtractor={keyExtractor}
         contentContainerStyle={{ paddingBottom: scrollBottom, paddingTop: 4 }}
         refreshing={loading}
         onRefresh={load}
-        renderItem={({ item }) => <TradeCard trade={item} />}
-        ListEmptyComponent={
-          loading ? (
-            <ActivityIndicator color={colors.inverseBg} style={{ marginTop: 24 }} />
-          ) : (
-            <Text style={styles.empty}>
-              No trades yet. On the Dashboard, tap Start auto-trading and keep the server running. Orders
-              appear after a signal fires (usually during market hours).
-            </Text>
-          )
-        }
+        renderItem={renderTrade}
+        ListEmptyComponent={listEmpty}
+      />
+      <TradeDetailModal
+        trade={detailTrade}
+        visible={detailTrade !== null}
+        onClose={() => setDetailTrade(null)}
       />
     </SafeAreaView>
   );

@@ -3,6 +3,8 @@
  * excluding NYSE full-day closures. Display times use America/Los_Angeles (PST/PDT).
  */
 
+import { formatAppDate, formatAppTime } from '@/lib/appDateTime';
+
 export type UsEquityMarketSummary = {
   isOpen: boolean;
   headline: string;
@@ -118,25 +120,30 @@ function isRthOpen(now: Date, ny: NyClock): boolean {
   return isSessionDay(ny) && ny.minuteOfDay >= OPEN_MIN && ny.minuteOfDay < CLOSE_MIN;
 }
 
+function pacificZoneAbbrev(d: Date): string {
+  return (
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: PACIFIC_TZ,
+      timeZoneName: 'short',
+    })
+      .formatToParts(d)
+      .find((p) => p.type === 'timeZoneName')?.value ?? ''
+  );
+}
+
 function formatPacificTime(d: Date, withZone: boolean): string {
-  return d.toLocaleTimeString('en-US', {
-    timeZone: PACIFIC_TZ,
-    hour: 'numeric',
-    minute: '2-digit',
-    ...(withZone ? { timeZoneName: 'short' } : {}),
-  });
+  const t = formatAppTime(d, { timeZone: PACIFIC_TZ });
+  if (!withZone) return t;
+  const tz = pacificZoneAbbrev(d);
+  return tz ? `${t} ${tz}` : t;
 }
 
 function formatPacificDateTime(d: Date): string {
-  return d.toLocaleString('en-US', {
-    timeZone: PACIFIC_TZ,
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    timeZoneName: 'short',
-  });
+  const wd = new Intl.DateTimeFormat('en-US', { timeZone: PACIFIC_TZ, weekday: 'short' }).format(d);
+  const datePart = formatAppDate(d, { timeZone: PACIFIC_TZ });
+  const timePart = formatAppTime(d, { timeZone: PACIFIC_TZ });
+  const tz = pacificZoneAbbrev(d);
+  return `${wd} ${datePart} ${timePart}${tz ? ` ${tz}` : ''}`;
 }
 
 function findNextSessionOpenUtc(from: Date): Date | null {

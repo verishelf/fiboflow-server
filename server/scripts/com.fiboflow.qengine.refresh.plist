@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  macOS LaunchAgent: weekly Q-engine train + backtest (Sunday 04:15 local).
+  1. Edit WorkingDirectory and the path to refresh_qengine_ml.sh for your checkout.
+  2. cp to ~/Library/LaunchAgents/com.fiboflow.qengine.refresh.plist
+  3. launchctl load ~/Library/LaunchAgents/com.fiboflow.qengine.refresh.plist
+  See docs/qengine-ml-refresh.md and docs/oos-strategy-culling.md
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.fiboflow.qengine.refresh</string>
+  <key>WorkingDirectory</key>
+  <string>/Users/apple/Desktop/Apps/fiboflow/server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/apple/Desktop/Apps/fiboflow/server/scripts/refresh_qengine_ml.sh</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <!-- launchd: 1 = Sunday … 7 = Saturday -->
+    <key>Weekday</key>
+    <integer>1</integer>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>15</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/tmp/fiboflow-qengine-refresh.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/fiboflow-qengine-refresh.log</string>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>
