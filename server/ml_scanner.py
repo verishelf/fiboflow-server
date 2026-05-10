@@ -9,6 +9,7 @@ import pandas as pd
 
 from config import Settings
 from data_manager import insert_ml_training_sample
+from ml_drift import effective_ai_weight, get_drift_monitor
 from ml_model import (
     FEATURE_ORDER,
     LSTMDirectionModel,
@@ -16,6 +17,8 @@ from ml_model import (
     build_feature_vector,
     get_xgb_model,
 )
+from fundamentals import fundamentals_features
+from news_sentiment import news_sentiment_24h
 
 
 def _blend_confidence(ai_conf: float, ml_conf: float, ai_weight: float) -> float:
@@ -84,6 +87,9 @@ def enrich_opportunities_ml(
     if ml_blend_ai_weight_override is not None:
         ai_w = float(ml_blend_ai_weight_override)
     ai_w = max(0.2, min(0.9, ai_w))
+    ai_w, drift_snap = effective_ai_weight(settings, ai_w)
+    drift_monitor = get_drift_monitor(settings)
+    drift_active = bool(drift_snap.get("drift_active"))
 
     move_m = None
     if getattr(settings, "qengine_move_model_enabled", True):
@@ -99,8 +105,9 @@ def enrich_opportunities_ml(
         sym = row.get("symbol") or ""
         df = ltf_by_sym.get(sym)
         d = dict(row)
-        ai_conf = float(d.get("confidence_adjusted") or d.get("confidence") or 0.0)
         rule_sig = str(d.get("signal") or "HOLD")
+        d["rule_signal"] = rule_sig
+        ai_conf = float(d.get("confidence_adjusted") or d.get("confidence") or 0.0)
         fib_prox = float(d.get("fib_proximity") or 0.0)
         near_fib = bool(d.get("near_fib_zone"))
         regime = str(d.get("regime") or "RANGING")
@@ -123,6 +130,12 @@ def enrich_opportunities_ml(
             ind_snap = compute_indicators(df)
         except Exception:
             ind_snap = None
+        sent = news_sentiment_24h(sym, settings)
+        if sent != 0.0:
+            d["news_sentiment_24h"] = round(float(sent), 4)
+        fund = fundamentals_features(sym, settings)
+        if any(abs(v) > 1e-9 for v in fund.values()):
+            d["fundamentals"] = {k: round(v, 4) for k, v in fund.items()}
         X = build_feature_vector(
             df,
             fib_prox=fib_prox,
@@ -130,6 +143,8 @@ def enrich_opportunities_ml(
             regime=regime,
             session=session,
             ind=ind_snap,
+            news_sentiment_24h=sent,
+            fundamentals=fund,
         )
         if X is None:
             d["ml_applied"] = False
@@ -155,6 +170,19 @@ def enrich_opportunities_ml(
                 lstm_r = None
         combined = _ensemble_prob(xgb_r, lstm_r, settings)
 
+        if sent != 0.0:
+            # Soft sentiment nudge so the new feature has impact even before the
+            # next retrain promotes a model that learns it. Capped to ±5pp on
+            # prob_up so it can't flip a signal on noisy headlines alone.
+            nudged = float(combined.prob_up) + 0.05 * float(sent)
+            nudged = max(0.0, min(1.0, nudged))
+            certainty = abs(nudged - 0.5) * 2.0
+            combined = MLPredictResult(
+                prob_up=nudged,
+                direction=1 if nudged >= 0.5 else 0,
+                confidence=float(max(0.0, min(100.0, certainty * 100.0))),
+            )
+
         ml_conf = combined.confidence
         blended = _blend_confidence(ai_conf, ml_conf, ai_w)
         merged_sig = _merge_signals(rule_sig, combined.prob_up)
@@ -175,6 +203,18 @@ def enrich_opportunities_ml(
         d["signal"] = merged_sig
         d["strategy_profile"] = "AI_ML_HYBRID"
         d["hybrid_rank_score"] = blended + float(d.get("score") or 0.0) * 0.01
+        if drift_active:
+            d["ml_drift_active"] = True
+            d["ml_drift_reason"] = drift_snap.get("last_reason")
+
+        try:
+            ts_now = float(getattr(df.index[-1], "timestamp", lambda: 0.0)())
+            close_now = float(df["close"].iloc[-1])
+            if ts_now > 0 and np.isfinite(close_now):
+                drift_monitor.observe_bar(sym, ts_now, close_now)
+                drift_monitor.record_prediction(sym, ts_now, combined.prob_up, close_now)
+        except Exception:
+            pass
 
         if move_m is not None and getattr(move_m, "is_available", False):
             try:

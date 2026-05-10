@@ -3,6 +3,8 @@ import { useFocusEffect } from '@react-navigation/native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     Animated,
+    AppState,
+    type AppStateStatus,
     Easing,
     LayoutChangeEvent,
     StyleSheet,
@@ -11,7 +13,7 @@ import {
 } from 'react-native';
 
 import { getTickerMarquee } from '@/lib/api';
-import { useRefreshOnAppActive } from '@/lib/sync-hooks';
+import { useStaleRequestGuard } from '@/lib/sync-hooks';
 import { useTradingTheme } from '@/lib/theme-context';
 import type { TradingPalette } from '@/lib/trading-theme';
 import type { TickerMarqueeItem } from '@/lib/types';
@@ -76,25 +78,44 @@ export function StockMarquee() {
   const [segmentW, setSegmentW] = useState(0);
   const translateX = useRef(new Animated.Value(0)).current;
   const loopRef = useRef<Animated.CompositeAnimation | null>(null);
+  const staleGuard = useStaleRequestGuard();
 
   const load = useCallback(async () => {
+    const isCurrent = staleGuard();
     try {
       const { items: next } = await getTickerMarquee();
+      if (!isCurrent()) return;
       setItems(Array.isArray(next) ? next : []);
     } catch {
+      if (!isCurrent()) return;
       setItems([]);
     }
-  }, []);
+  }, [staleGuard]);
 
+  /**
+   * Marquee was polling /ticker-marquee every 10s — a redundant request loop on top of
+   * the dashboard's own batch. The cache layer (`lib/api.ts`) already serves marquee data
+   * with a 15s TTL, so we slow the poll to 30s and pause it when the app is backgrounded.
+   * Repeated callers within the TTL hit the cache instead of the network.
+   */
+  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   useFocusEffect(
     useCallback(() => {
-      load();
-      const id = setInterval(load, 10_000);
-      return () => clearInterval(id);
+      void load();
+      const id = setInterval(() => {
+        if (appStateRef.current === 'active') void load();
+      }, 30_000);
+      const sub = AppState.addEventListener('change', (s) => {
+        const wasInactive = appStateRef.current !== 'active';
+        appStateRef.current = s;
+        if (s === 'active' && wasInactive) void load();
+      });
+      return () => {
+        clearInterval(id);
+        sub.remove();
+      };
     }, [load]),
   );
-
-  useRefreshOnAppActive(load);
 
   const onSegmentLayout = useCallback((e: LayoutChangeEvent) => {
     const w = e.nativeEvent.layout.width;

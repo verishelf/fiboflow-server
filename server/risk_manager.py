@@ -36,17 +36,41 @@ def equity_for_position_sizing(equity: float, buying_power: float | None) -> flo
     return float(equity)
 
 
+# ATR-based stop distance: clamp atr_pct to a sane range so calm names don't
+# get oversized (atr=0.001 → 1200-share orders) and storms don't undersize
+# (atr=0.20 → 0 shares). Bounds match Track B in the FiboFlow speed-and-profit
+# plan: floor 0.4% / ceiling 4%.
+ATR_STOP_FLOOR = 0.004
+ATR_STOP_CEIL = 0.04
+
+
 def shares_for_risk(
     equity: float,
     risk_pct: float,
     price: float,
     stop_pct: float = 0.012,
+    atr_pct: float | None = None,
 ) -> float:
-    """Position size: risk dollars / (price * stop distance)."""
+    """Position size: risk dollars / (price * stop distance).
+
+    When `atr_pct` (decimal, e.g. 0.018 for 1.8%) is supplied the stop distance
+    becomes max(stop_pct, clamp(atr_pct, [0.4%, 4%])). This way a high-volatility
+    name like BTC sizes down (wider stop -> fewer shares) and a calm large-cap
+    sizes up gracefully without ever exceeding the risk budget per trade.
+    """
     if price <= 0 or equity <= 0 or stop_pct <= 0:
         return 0.0
+    eff_stop = float(stop_pct)
+    if atr_pct is not None:
+        try:
+            ap = float(atr_pct)
+        except (TypeError, ValueError):
+            ap = 0.0
+        if ap > 0:
+            ap = max(ATR_STOP_FLOOR, min(ATR_STOP_CEIL, ap))
+            eff_stop = max(eff_stop, ap)
     risk_dollars = equity * risk_pct
-    per_share = price * stop_pct
+    per_share = price * eff_stop
     if per_share <= 0:
         return 0.0
     q = risk_dollars / per_share

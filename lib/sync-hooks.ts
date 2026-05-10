@@ -3,6 +3,18 @@ import { useCallback, useEffect, useRef } from 'react';
 import { AppState, type AppStateStatus } from 'react-native';
 
 /**
+ * Call at the start of an async load; after awaits, use `if (!isCurrent()) return` before
+ * setState so overlapping refreshes (poll + focus + pull) cannot apply stale results.
+ */
+export function useStaleRequestGuard(): () => () => boolean {
+  const gen = useRef(0);
+  return useCallback((): (() => boolean) => {
+    const my = ++gen.current;
+    return () => my === gen.current;
+  }, []);
+}
+
+/**
  * Refetch when the tab gains focus so changes made on another screen (e.g. Settings, Assets)
  * show up immediately without waiting for a poll interval.
  */

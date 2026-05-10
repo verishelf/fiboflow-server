@@ -63,6 +63,19 @@ FEATURE_ORDER: tuple[str, ...] = (
     "sess_lon",
     "sess_ny",
     "sess_off",
+    # News sentiment in [-1, +1] over the last 24h. Newly added — older XGB
+    # artifacts only know about the first 20 columns; predict_row slices the
+    # feature vector to the model's `n_features_in_` so deployments don't break
+    # before the next retrain promotes a model trained with the new feature.
+    "news_sentiment_24h",
+    # Optional fundamentals (FUNDAMENTALS_FEATURE_ENABLED). Same backward-compat
+    # contract as news_sentiment_24h: the model only sees them after the next
+    # retrain. predict_row pads/slices so live inference is never blocked.
+    "fund_market_cap_log",
+    "fund_days_to_earnings",
+    "fund_sector_tech",
+    "fund_sector_finance",
+    "fund_sector_other",
 )
 
 
@@ -119,6 +132,8 @@ def build_feature_vector(
     regime: str,
     session: str,
     ind: Any | None,
+    news_sentiment_24h: float = 0.0,
+    fundamentals: dict[str, float] | None = None,
 ) -> np.ndarray | None:
     """Single-row feature vector aligned with FEATURE_ORDER."""
     if df is None or len(df) < 60:
@@ -161,6 +176,21 @@ def build_feature_vector(
     rt, rv = _regime_bits(regime)
     sa, sl, sn, sof = _session_bits(session)
 
+    sent = float(news_sentiment_24h)
+    if not np.isfinite(sent):
+        sent = 0.0
+    sent = max(-1.0, min(1.0, sent))
+    fund_src = fundamentals or {}
+
+    def _ff(key: str) -> float:
+        try:
+            v = float(fund_src.get(key, 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+        if not np.isfinite(v):
+            return 0.0
+        return float(max(-1.0, min(1.0, v)))
+
     vec = np.array(
         [
             rsi_v,
@@ -183,6 +213,12 @@ def build_feature_vector(
             sl,
             sn,
             sof,
+            sent,
+            _ff("fund_market_cap_log"),
+            _ff("fund_days_to_earnings"),
+            _ff("fund_sector_tech"),
+            _ff("fund_sector_finance"),
+            _ff("fund_sector_other"),
         ],
         dtype=np.float32,
     )
@@ -236,6 +272,12 @@ class XGBoostDirectionModel:
         if not self.is_available or X is None or len(X) == 0:
             return MLPredictResult(prob_up=0.5, direction=1, confidence=0.0)
         try:
+            expected = int(getattr(self._clf, "n_features_in_", X.shape[1]))
+            if X.shape[1] > expected:
+                X = X[:, :expected]
+            elif X.shape[1] < expected:
+                pad = np.zeros((X.shape[0], expected - X.shape[1]), dtype=X.dtype)
+                X = np.concatenate([X, pad], axis=1)
             proba = np.asarray(self._clf.predict_proba(X)[0], dtype=float)
         except Exception:
             return MLPredictResult(prob_up=0.5, direction=1, confidence=0.0)
@@ -286,6 +328,8 @@ class XGBoostDirectionModel:
         session: str,
         fib_prox_default: float = 0.0,
         near_fib_default: bool = False,
+        symbol: str | None = None,
+        settings: Settings | None = None,
     ) -> tuple[np.ndarray, np.ndarray] | tuple[None, None]:
         if df is None or len(df) < 80 + horizon:
             return None, None
@@ -297,6 +341,15 @@ class XGBoostDirectionModel:
         from fibonacci_engine import near_fib_zone_from_df
         from indicators import compute_indicators
         from market_regime import detect_regime
+
+        fund: dict[str, float] | None = None
+        if symbol and settings is not None and bool(getattr(settings, "fundamentals_feature_enabled", False)):
+            try:
+                from fundamentals import fundamentals_features
+
+                fund = fundamentals_features(symbol, settings)
+            except Exception:
+                fund = None
 
         for i in range(60, len(d) - horizon):
             sub = d.iloc[: i + 1]
@@ -320,6 +373,7 @@ class XGBoostDirectionModel:
                 regime=regime,
                 session=session,
                 ind=ind,
+                fundamentals=fund,
             )
             if vec is None:
                 continue
@@ -430,12 +484,31 @@ def train_xgb_on_dataframes(
     horizon: int,
     session: str,
 ) -> bool:
-    """Train one global model from multiple symbol histories (walk-forward labels)."""
+    """Train one global model from multiple symbol histories with walk-forward CV + promotion gate.
+
+    Strategy:
+      1. Build per-symbol (X, y) blocks. Order is preserved per symbol so within-symbol
+         time order is intact across the concatenated matrix.
+      2. Run K-fold expanding-window CV with an embargo of `horizon` rows between
+         train and validation to avoid forward-label leakage (purged-CV style).
+      3. Compute mean OOS log-loss + Brier. If the candidate beats both:
+           a) a naive 0.5 prior baseline, AND
+           b) the previously promoted model's OOS log-loss (when present in xgb_meta.json)
+         then we retrain on the full set and persist. Otherwise we keep the existing model.
+
+    Returns True iff the model was promoted.
+    """
     all_x: list[np.ndarray] = []
     all_y: list[np.ndarray] = []
     model = XGBoostDirectionModel(settings)
     for _sym, df in frames.items():
-        X, y = model.build_training_matrix(df, horizon=horizon, session=session)
+        X, y = model.build_training_matrix(
+            df,
+            horizon=horizon,
+            session=session,
+            symbol=_sym,
+            settings=settings,
+        )
         if X is not None and y is not None:
             all_x.append(X)
             all_y.append(y)
@@ -443,7 +516,161 @@ def train_xgb_on_dataframes(
         return False
     Xtr = np.vstack(all_x)
     ytr = np.concatenate(all_y)
-    return model.train(Xtr, ytr)
+    if len(np.unique(ytr)) < 2:
+        return False
+
+    cv = _walkforward_cv_xgb(settings, Xtr, ytr, embargo=int(horizon))
+    if cv is None:
+        return False
+
+    if not _passes_promotion_gate(settings, cv):
+        try:
+            path = xgb_model_path(settings)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            (path.parent / "xgb_cv_rejected.json").write_text(
+                json.dumps({"rejected_at": time.time(), **cv}), encoding="utf-8"
+            )
+        except Exception:
+            pass
+        return False
+
+    promoted = model.train(Xtr, ytr)
+    if promoted:
+        try:
+            from ml_drift import reset_drift_monitor
+
+            reset_drift_monitor()
+        except Exception:
+            pass
+        try:
+            path = xgb_model_path(settings)
+            meta_path = path.parent / "xgb_meta.json"
+            existing: dict[str, Any] = {}
+            if meta_path.is_file():
+                try:
+                    existing = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    existing = {}
+            existing.update(
+                {
+                    "cv_logloss": cv["logloss"],
+                    "cv_brier": cv["brier"],
+                    "cv_auc": cv["auc"],
+                    "cv_folds": cv["folds"],
+                    "cv_horizon_embargo": int(horizon),
+                    "cv_promoted_at": time.time(),
+                }
+            )
+            meta_path.write_text(json.dumps(existing), encoding="utf-8")
+        except Exception:
+            pass
+    return promoted
+
+
+def _walkforward_cv_xgb(
+    settings: Settings,
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    embargo: int,
+    folds: int = 5,
+) -> dict[str, float] | None:
+    """Expanding-window walk-forward CV with `embargo` rows purged between train/val."""
+    xpkg = _get_xgboost()
+    if xpkg is None:
+        return None
+    n = int(len(X))
+    if n < 200:
+        return None
+    folds = max(3, min(folds, 6))
+    fold_size = n // (folds + 1)
+    if fold_size < 30:
+        return None
+
+    log_losses: list[float] = []
+    briers: list[float] = []
+    aucs: list[float] = []
+    eps = 1e-6
+    embargo = max(0, int(embargo))
+
+    for k in range(1, folds + 1):
+        train_end = fold_size * k
+        val_start = train_end + embargo
+        val_end = val_start + fold_size
+        if val_end > n or train_end <= 0:
+            continue
+        Xtr = X[:train_end]
+        ytr = y[:train_end]
+        Xva = X[val_start:val_end]
+        yva = y[val_start:val_end]
+        if len(np.unique(ytr)) < 2 or len(np.unique(yva)) < 2:
+            continue
+        try:
+            clf = xpkg.XGBClassifier(
+                n_estimators=int(getattr(settings, "ml_xgb_estimators", 120)),
+                max_depth=int(getattr(settings, "ml_xgb_max_depth", 5)),
+                learning_rate=float(getattr(settings, "ml_xgb_learning_rate", 0.08)),
+                subsample=0.85,
+                colsample_bytree=0.85,
+                objective="binary:logistic",
+                eval_metric="logloss",
+                random_state=42,
+                n_jobs=2,
+            )
+            clf.fit(Xtr, ytr)
+            proba = np.asarray(clf.predict_proba(Xva), dtype=float)
+            p_up = proba[:, 1] if proba.shape[1] >= 2 else proba[:, 0]
+            p_clip = np.clip(p_up, eps, 1.0 - eps)
+            ll = float(-np.mean(yva * np.log(p_clip) + (1 - yva) * np.log(1 - p_clip)))
+            br = float(np.mean((p_up - yva) ** 2))
+            log_losses.append(ll)
+            briers.append(br)
+            aucs.append(_simple_auc(yva.astype(int), p_up))
+        except Exception:
+            continue
+
+    if not log_losses:
+        return None
+    return {
+        "logloss": float(np.mean(log_losses)),
+        "brier": float(np.mean(briers)),
+        "auc": float(np.mean(aucs)) if aucs else 0.5,
+        "folds": int(len(log_losses)),
+    }
+
+
+def _simple_auc(y_true: np.ndarray, scores: np.ndarray) -> float:
+    """Mann-Whitney-U based AUC; avoids scikit-learn dependency."""
+    pos = scores[y_true == 1]
+    neg = scores[y_true == 0]
+    if pos.size == 0 or neg.size == 0:
+        return 0.5
+    order = np.argsort(np.concatenate([pos, neg]))
+    ranks = np.empty(order.size, dtype=float)
+    ranks[order] = np.arange(1, order.size + 1, dtype=float)
+    rank_sum_pos = ranks[: pos.size].sum()
+    auc = (rank_sum_pos - pos.size * (pos.size + 1) / 2.0) / (pos.size * neg.size)
+    return float(max(0.0, min(1.0, auc)))
+
+
+def _passes_promotion_gate(settings: Settings, cv: dict[str, float]) -> bool:
+    """Reject the candidate unless it beats baseline + the currently deployed model."""
+    baseline_ll = float(-np.log(0.5))  # 0.6931 — naive prior on a balanced binary.
+    margin = float(getattr(settings, "ml_promotion_margin", 0.005) or 0.005)
+    if cv["logloss"] >= baseline_ll - margin:
+        return False
+    if cv["auc"] < float(getattr(settings, "ml_promotion_min_auc", 0.52) or 0.52):
+        return False
+    try:
+        meta_path = xgb_model_path(settings).parent / "xgb_meta.json"
+        if meta_path.is_file():
+            prev = json.loads(meta_path.read_text(encoding="utf-8"))
+            prev_ll = prev.get("cv_logloss")
+            if prev_ll is not None and cv["logloss"] >= float(prev_ll) - margin:
+                return False
+    except Exception:
+        pass
+    return True
 
 
 def train_lstm_on_dataframes(settings: Settings, frames: dict[str, pd.DataFrame], horizon: int) -> bool:

@@ -1,21 +1,30 @@
+import { useTradingTheme } from '@/lib/theme-context';
+import type { TradingPalette } from '@/lib/trading-theme';
+
+const fromPalette: Record<
+  'text' | 'background' | 'tint' | 'icon' | 'tabIconDefault' | 'tabIconSelected',
+  (c: TradingPalette) => string
+> = {
+  text: (c) => c.text,
+  background: (c) => c.bg,
+  tint: (c) => c.accent,
+  icon: (c) => c.muted,
+  tabIconDefault: (c) => c.muted,
+  tabIconSelected: (c) => c.accent,
+};
+
 /**
- * Learn more about light and dark modes:
- * https://docs.expo.dev/guides/color-schemes/
+ * Resolves a semantic color from the in-app trading theme (user dark-mode toggle),
+ * with optional per-mode overrides. Aligns with `ThemedView` / `ThemedText`.
  */
-
-import { Colors } from '@/constants/theme';
-import { useColorScheme } from '@/hooks/use-color-scheme';
-
 export function useThemeColor(
   props: { light?: string; dark?: string },
-  colorName: keyof typeof Colors.light & keyof typeof Colors.dark
+  colorName: keyof typeof fromPalette,
 ) {
-  const theme = useColorScheme() ?? 'light';
-  const colorFromProps = props[theme];
-
+  const { isDark, colors } = useTradingTheme();
+  const colorFromProps = isDark ? props.dark : props.light;
   if (colorFromProps) {
     return colorFromProps;
-  } else {
-    return Colors[theme][colorName];
   }
+  return fromPalette[colorName](colors);
 }

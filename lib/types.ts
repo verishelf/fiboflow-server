@@ -24,6 +24,46 @@ export interface PositionRow {
   unrealized_pl: string;
 }
 
+export type EntryReason =
+  | 'ai_scanner'
+  | 'strategy_engine'
+  | 'classic_hybrid'
+  | 'classic_standard'
+  | 'classic_fibonacci'
+  | 'manual_bracket'
+  | 'manual_market';
+
+export type ExitReason =
+  | 'counter_signal'
+  | 'trail_stop'
+  | 'time_stop'
+  | 'kill_switch'
+  | 'bracket_tp'
+  | 'bracket_sl'
+  | 'manual'
+  | 'scanner_signal'
+  | 'submit_error';
+
+/**
+ * Structured payload written by `server/trade_attribution.build_decision`.
+ * Legacy rows may have `source` only — TradeCard handles the fallback.
+ */
+export interface TradeDecisionPayload {
+  side?: 'BUY' | 'SELL' | string;
+  source?: string;
+  entry_reason?: EntryReason | string;
+  exit_reason?: ExitReason | string;
+  regime?: string | null;
+  mtf_ok?: boolean | null;
+  confidence?: number | null;
+  ml_prob_up?: number | null;
+  atr_pct_used?: number | null;
+  risk_pct_used?: number | null;
+  submit_error?: string | null;
+  // Anything else (gates, signal, sizing, components, etc.) is passed through.
+  [key: string]: unknown;
+}
+
 export interface TradeRow {
   id?: string;
   user_id?: string;
@@ -38,7 +78,47 @@ export interface TradeRow {
   external_id?: string | null;
   created_at?: string;
   /** Server attribution JSON (gates, signal, sizing) when present */
-  decision_json?: Record<string, unknown> | null;
+  decision_json?: TradeDecisionPayload | Record<string, unknown> | null;
+}
+
+export interface BarsResponse {
+  symbol: string;
+  closes: number[];
+  count: number;
+}
+
+export interface ExitReasonBucket {
+  reason: ExitReason | 'unknown' | string;
+  trades: number;
+  wins: number;
+  losses: number;
+  pnl_sum: number;
+  pnl_share: number;
+  win_rate: number;
+}
+
+export interface ExitReasonAttributionResponse {
+  total_closed_trades: number;
+  total_pnl: number;
+  by_exit_reason: ExitReasonBucket[];
+  broker_mode?: string;
+  date?: string;
+}
+
+export interface SlippageByPath {
+  execution_path: string;
+  trades: number;
+  avg_slippage_bps: number;
+}
+
+export interface SlippageSummaryResponse {
+  window_days: number;
+  trades_with_fill: number;
+  avg_slippage_bps: number;
+  median_slippage_bps: number;
+  by_execution_path: SlippageByPath[];
+  broker_mode?: string;
+  date?: string;
 }
 
 export interface PerformanceRow {
@@ -225,6 +305,111 @@ export interface StrategyEngineEvaluateResponse {
   components?: StrategyEngineComponentRow[];
   indicators?: Record<string, number>;
   risk?: Record<string, unknown>;
+  brain?: StrategyEngineBrainExtras;
+}
+
+export interface StrategyEngineBrainExtras {
+  hybrid_signal?: string | null;
+  hybrid_probability?: number | null;
+  mtf_ok?: boolean | null;
+  regime?: string | null;
+  regime_atr_pct?: number | null;
+  ma_slope?: number | null;
+  downgraded_to_hold?: string | null;
+  trend?: number | null;
+  rsi?: number | null;
+  fib_proximity?: number | null;
+  standard_signal?: string | null;
+  fibonacci_signal?: string | null;
+  ml_prob_up?: number | null;
+  ml_direction?: number | null;
+  ml_confidence?: number | null;
+}
+
+/** Advisory paper stats vs LIVE_SCALE_* thresholds (GET /settings). Does not enforce routing. */
+export interface LiveScaleAdvisory {
+  advisory: boolean;
+  lookback_cap: number;
+  metrics: {
+    win_rate: number;
+    drawdown: number;
+    total_pnl: number;
+    trades_count: number;
+  };
+  thresholds: {
+    min_paper_trades: number;
+    min_win_rate: number;
+    max_rolling_drawdown: number;
+  };
+  checks: Array<{
+    id: string;
+    label: string;
+    pass: boolean;
+    value: number;
+  }>;
+  all_checks_pass: boolean;
+  doc: string;
+}
+
+export interface StrategyEdgeRow {
+  strategy: string;
+  trades_count: number;
+  win_rate: number;
+  drawdown: number;
+  total_pnl: number;
+  note: string;
+}
+
+export interface StrategyEdgeSnapshot {
+  paper_or_live: string;
+  strategies: StrategyEdgeRow[];
+  consider_disabling: StrategyEdgeRow[];
+  doc: string;
+}
+
+export interface PaperLiveParityCheck {
+  id: string;
+  label: string;
+  pass: boolean;
+}
+
+export interface PaperLiveParitySnapshot {
+  ui_paper_or_live: string;
+  risk_pct: number;
+  alpaca_stock_feed: string;
+  live_keys_configured: boolean;
+  scan_assets: string[];
+  scan_asset_count: number;
+  checks: PaperLiveParityCheck[];
+  notes: string[];
+  all_checks_pass: boolean;
+  doc: string;
+}
+
+export interface PerformanceInsightsResponse {
+  user_id: string;
+  broker_mode: string;
+  strategy_edge_paper: StrategyEdgeSnapshot;
+  strategy_edge_live: StrategyEdgeSnapshot;
+  slippage: SlippageSummaryResponse;
+  paper_live_parity: PaperLiveParitySnapshot;
+  regime: {
+    regime: string;
+    atr_pct?: number;
+    ma_slope?: number;
+    symbol?: string;
+    broker_mode?: string;
+    note?: string;
+    [key: string]: unknown;
+  };
+  date: string;
+}
+
+export interface RuntimeSubsystems {
+  ml_enabled: boolean;
+  qengine_enabled: boolean;
+  bandit_enabled: boolean;
+  ai_learning_enabled_runtime: boolean;
 }
 
 export interface AppSettingsResponse {
@@ -241,6 +426,8 @@ export interface AppSettingsResponse {
   /** When true, server periodically runs ai_learning_cycle and applies nudges to scoring/sizing. */
   ai_learning_enabled?: boolean;
   ai_learning?: AiLearningInfo;
+  /** Server has paper Alpaca key + secret (orders and quotes for paper mode). */
+  paper_keys_configured?: boolean;
   /** Server has ALPACA_LIVE_KEY + ALPACA_LIVE_SECRET (user may enable live mode). */
   live_eligible: boolean;
   /** Legacy API field; always true — paper metrics do not block live routing. */
@@ -261,6 +448,33 @@ export interface AppSettingsResponse {
       eligible: boolean;
     }
   >;
+  risk_controls?: RiskControls;
+  /**
+   * Server intent: day-trading vs swing (longer-hold) risk presets.
+   * null/undefined = never applied presets (env defaults on server).
+   */
+  day_trading?: boolean | null;
+  /** Paper scaling readiness checks; see server/docs/live-scale-rules.md */
+  live_scale_advisory?: LiveScaleAdvisory;
+  /** Per-strategy paper PnL hints; see server/docs/oos-strategy-culling.md */
+  strategy_edge_paper?: StrategyEdgeSnapshot;
+  /** Config / persistence parity checklist; see server/docs/paper-live-parity.md */
+  paper_live_parity?: PaperLiveParitySnapshot;
+  /** Env-level subsystem switches (ML / Q-engine / bandit). */
+  runtime_subsystems?: RuntimeSubsystems;
+  /** When true, AI scanner loop closes longs whose ranked row signals SELL. */
+  auto_sell_scanner_signal?: boolean;
+}
+
+/** Live-tunable risk knobs (POST /settings { risk_controls: { ... } }). */
+export interface RiskControls {
+  kill_switch_max_daily_dd: number;
+  kill_switch_max_loss_streak: number;
+  kill_switch_skip_daily_dd_under_usd: number;
+  max_open_positions: number;
+  max_correlation_bucket_pct: number;
+  max_position_hold_sec: number;
+  max_asset_exposure_pct: number;
 }
 
 export interface AutoTogglePayload {
@@ -283,6 +497,17 @@ export interface SettingsPatch {
   strategy_engine?: Partial<StrategyEngineConfig> & {
     toggles?: Partial<StrategyEngineToggles>;
   };
+  /** Live-tunable risk knobs (kill switch, portfolio caps, max-hold timer). */
+  risk_controls?: Partial<RiskControls>;
+  /** When set, server applies bundled day vs swing risk presets (see Settings screen). */
+  day_trading?: boolean;
+  /** When set, scanner-driven exits run each auto-trade loop when scanner signals SELL. */
+  auto_sell_scanner_signal?: boolean;
+  /** Omit to leave unchanged; send "" to clear. Stored server-side / Supabase when migrated. Never returned on GET. */
+  alpaca_paper_key?: string;
+  alpaca_paper_secret?: string;
+  alpaca_live_key?: string;
+  alpaca_live_secret?: string;
 }
 
 export interface SelectedAssetsPayload {
@@ -295,6 +520,10 @@ export interface SelectedAssetsPayload {
 /** One sample from GET /trader/activity (server trading loop ring buffer). */
 export interface TraderActivityEvent {
   t?: string;
+  /** Unique id per loop tick (server); avoids merge dedupe eating fresh rows. */
+  event_id?: string;
+  /** When row comes from GET /trader/activity/history (Supabase insert time). */
+  stored_at?: string;
   auto_trade?: boolean;
   symbol?: string;
   order_mode?: string;
@@ -311,6 +540,15 @@ export interface TraderActivityResponse {
   poll_interval_sec: number;
   events: TraderActivityEvent[];
 }
+
+export interface TraderActivityHistoryResponse {
+  poll_interval_sec: number;
+  paper_or_live: PaperOrLive;
+  events: TraderActivityEvent[];
+  /** supabase when rows come from DB; memory from in-process buffer only */
+  storage: string;
+}
+
 
 /** Last trading-loop snapshot from the server (poll interval in server config). */
 export interface TraderStatusSnapshot {

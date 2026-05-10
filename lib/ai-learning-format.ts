@@ -1,3 +1,4 @@
+import { formatAppDateTime } from '@/lib/appDateTime';
 import type { AiLearningInfo } from '@/lib/types';
 
 function strategyLabel(key: string): string {
@@ -35,9 +36,7 @@ export function aiLearningLastRunLines(
     try {
       const d = new Date(last.created_at);
       if (!Number.isNaN(d.getTime())) {
-        lines.push(
-          `Last updated ${d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`,
-        );
+        lines.push(`Last updated ${formatAppDateTime(d)}`);
       }
     } catch {
       /* skip */

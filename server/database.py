@@ -4,6 +4,7 @@ Also keeps an in-memory trade ring buffer so /trades works without Supabase or w
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -11,7 +12,58 @@ from typing import Any
 import httpx
 
 from config import Settings
+import credential_vault
 from symbols import normalize_symbol
+
+logger = logging.getLogger(__name__)
+
+_ALPACA_CRED_COLS = (
+    "alpaca_paper_key",
+    "alpaca_paper_secret",
+    "alpaca_live_key",
+    "alpaca_live_secret",
+)
+
+
+def _fernet(settings: Settings):
+    return credential_vault.fernet_or_none(settings.fiboflow_credentials_fernet_key)
+
+
+def _hydrate_trading_settings_row(settings: Settings, row: dict[str, Any]) -> dict[str, Any]:
+    if not row:
+        return row
+    out = dict(row)
+    f = _fernet(settings)
+    blob = out.get("alpaca_credentials_enc")
+    if f and blob and str(blob).strip():
+        out = credential_vault.merge_into_row_decrypted(out, f, str(blob).strip())
+    return out
+
+
+def _maybe_encrypt_trading_settings_payload(
+    settings: Settings,
+    user_id: str,
+    row: dict[str, Any],
+) -> dict[str, Any]:
+    f = _fernet(settings)
+    if not f:
+        return row
+    if not any(k in row and row.get(k) is not None for k in _ALPACA_CRED_COLS):
+        return row
+    base = {k: "" for k in _ALPACA_CRED_COLS}
+    existing = load_settings_row(settings, user_id)
+    if existing:
+        for k in _ALPACA_CRED_COLS:
+            base[k] = str(existing.get(k) or "")
+    for k in _ALPACA_CRED_COLS:
+        if k in row and row[k] is not None:
+            base[k] = str(row[k] or "")
+    blob = credential_vault.encrypt_credentials_blob(f, base)
+    payload = {k: v for k, v in row.items() if k not in _ALPACA_CRED_COLS}
+    payload["alpaca_credentials_enc"] = blob
+    for k in _ALPACA_CRED_COLS:
+        payload[k] = None
+    return payload
 
 _HTTPX: httpx.Client | None = None
 
@@ -30,6 +82,9 @@ _MEMORY_LIMIT = 400
 
 _MEMORY_ASSET_AI: dict[str, list[dict[str, Any]]] = {}
 _MEMORY_ASSET_AI_LIMIT = 200
+
+_MEMORY_TRADER_ACTIVITY: list[dict[str, Any]] = []
+_MEMORY_TRADER_ACTIVITY_LIMIT = 2500
 
 
 def parse_trade_created_at(t: dict[str, Any]) -> datetime | None:
@@ -360,7 +415,8 @@ def fetch_performance_all(settings: Settings, user_id: str) -> list[dict[str, An
 def persist_settings_row(settings: Settings, user_id: str, row: dict[str, Any]) -> None:
     if not _supabase_ready(settings):
         return
-    payload = {"user_id": user_id, **row}
+    row_e = _maybe_encrypt_trading_settings_payload(settings, str(user_id), dict(row))
+    payload = {"user_id": user_id, **row_e}
     url = f"{_base(settings)}/trading_settings"
     h = {**_headers(settings), "Prefer": "resolution=merge-duplicates"}
     try:
@@ -380,10 +436,26 @@ def load_settings_row(settings: Settings, user_id: str) -> dict[str, Any] | None
         r.raise_for_status()
         data = r.json()
         if isinstance(data, list) and data:
-            return data[0]
+            return _hydrate_trading_settings_row(settings, data[0])
     except Exception:
         pass
     return None
+
+
+def ensure_user_row(settings: Settings, user_id: str, email: str | None = None) -> None:
+    if not _supabase_ready(settings):
+        return
+    payload = {
+        "id": str(user_id),
+        "email": (email or "").strip() or None,
+    }
+    url = f"{_base(settings)}/users"
+    h = {**_headers(settings), "Prefer": "resolution=merge-duplicates"}
+    try:
+        r = _http_client().post(url, headers=h, json=payload, params={"on_conflict": "id"})
+        r.raise_for_status()
+    except Exception:
+        pass
 
 
 def upsert_asset_ai_snapshots(
@@ -464,3 +536,157 @@ def fetch_asset_ai_snapshots(
         return data if isinstance(data, list) else []
     except Exception:
         return []
+
+
+def insert_trader_activity_event(
+    settings: Settings,
+    user_id: str,
+    paper_or_live: str,
+    payload: dict[str, Any],
+) -> None:
+    """Append one trading-loop sample for durable dashboards (Supabase + in-process fallback)."""
+    global _MEMORY_TRADER_ACTIVITY
+    pol = paper_or_live if paper_or_live in ("paper", "live") else "paper"
+    created = datetime.now(timezone.utc).isoformat()
+    mem_row = {
+        "user_id": str(user_id),
+        "paper_or_live": pol,
+        "payload": dict(payload),
+        "created_at": created,
+    }
+    _MEMORY_TRADER_ACTIVITY.insert(0, mem_row)
+    if len(_MEMORY_TRADER_ACTIVITY) > _MEMORY_TRADER_ACTIVITY_LIMIT:
+        _MEMORY_TRADER_ACTIVITY = _MEMORY_TRADER_ACTIVITY[:_MEMORY_TRADER_ACTIVITY_LIMIT]
+
+    if not _supabase_ready(settings):
+        return
+    url = f"{_base(settings)}/trader_activity_events"
+    body = {
+        "user_id": str(user_id),
+        "paper_or_live": pol,
+        "payload": payload,
+    }
+    try:
+        r = _http_client().post(url, headers=_headers(settings), json=body)
+        r.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        hint = ""
+        if e.response.status_code == 401:
+            hint = (
+                " Fix: set SUPABASE_SERVICE_ROLE_KEY to this project's service_role secret "
+                "(Dashboard → Project Settings → API), matching SUPABASE_URL; 401 means the JWT was rejected."
+            )
+        logger.warning(
+            "trader_activity_events Supabase insert failed (history will lag until fixed): %s.%s",
+            e,
+            hint,
+        )
+    except Exception as e:
+        logger.warning(
+            "trader_activity_events Supabase insert failed (history will lag until fixed): %s",
+            e,
+        )
+
+
+def _event_sort_ts(ev: dict[str, Any]) -> float:
+    """Prefer durable insert time, then loop tick ``t``, for stable ordering."""
+    for key in ("stored_at", "t"):
+        raw = ev.get(key)
+        if raw is None:
+            continue
+        try:
+            s = str(raw).replace("Z", "+00:00")
+            return datetime.fromisoformat(s).timestamp()
+        except (TypeError, ValueError, OSError):
+            continue
+    return 0.0
+
+
+def fetch_trader_activity_events(
+    settings: Settings,
+    user_id: str,
+    paper_or_live: str | None,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str]:
+    """Return newest-first loop samples merged from Supabase + memory; adds ``stored_at`` when known."""
+    lim = max(1, min(500, int(limit)))
+    pol = paper_or_live if paper_or_live in ("paper", "live") else None
+
+    mem = [r for r in _MEMORY_TRADER_ACTIVITY if str(r.get("user_id")) == str(user_id)]
+    if pol:
+        mem = [r for r in mem if r.get("paper_or_live") == pol]
+
+    db_rows: list[dict[str, Any]] = []
+    if _supabase_ready(settings):
+        params: dict[str, str] = {
+            "user_id": f"eq.{user_id}",
+            "order": "created_at.desc",
+            "limit": str(min(lim * 2, 500)),
+            "select": "payload,created_at",
+        }
+        if pol:
+            params["paper_or_live"] = f"eq.{pol}"
+        url = f"{_base(settings)}/trader_activity_events"
+        try:
+            r = _http_client().get(url, headers=_headers(settings), params=params)
+            r.raise_for_status()
+            data = r.json()
+            db_rows = data if isinstance(data, list) else []
+        except Exception:
+            db_rows = []
+
+    def _row_to_event(row: dict[str, Any], *, from_db: bool) -> dict[str, Any]:
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        out = dict(payload)
+        ca = row.get("created_at")
+        if ca:
+            out["stored_at"] = str(ca)
+        out["_source"] = "supabase" if from_db else "memory"
+        return out
+
+    events_acc: list[dict[str, Any]] = []
+    seen_eid: set[str] = set()
+    seen_t: set[str] = set()
+
+    for row in db_rows:
+        pl = row.get("payload")
+        if not isinstance(pl, dict):
+            continue
+        ev = _row_to_event(row, from_db=True)
+        eid = str(ev.get("event_id") or "").strip()
+        t_loop = str(ev.get("t") or "").strip()
+        if eid:
+            seen_eid.add(eid)
+        if t_loop:
+            seen_t.add(t_loop)
+        events_acc.append(ev)
+
+    for row in mem:
+        pl = row.get("payload")
+        if not isinstance(pl, dict):
+            continue
+        ev = _row_to_event(row, from_db=False)
+        eid = str(ev.get("event_id") or "").strip()
+        if eid and eid in seen_eid:
+            continue
+        t_loop = str(ev.get("t") or "").strip()
+        if t_loop and t_loop in seen_t:
+            continue
+        if eid:
+            seen_eid.add(eid)
+        if t_loop:
+            seen_t.add(t_loop)
+        events_acc.append(ev)
+
+    events_acc.sort(key=_event_sort_ts, reverse=True)
+    events = events_acc[:lim]
+
+    if db_rows and mem:
+        src = "supabase+memory"
+    elif db_rows:
+        src = "supabase"
+    else:
+        src = "memory"
+    return events, src

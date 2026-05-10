@@ -126,6 +126,7 @@ def to_opportunity_dict(o: OpportunityScore, *, extra: dict[str, Any] | None = N
         "symbol": o.symbol,
         "score": o.score,
         "signal": o.signal,
+        "rule_signal": o.signal,
         "confidence": round(o.confidence, 2),
         "breakdown": o.breakdown,
     }

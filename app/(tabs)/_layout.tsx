@@ -23,7 +23,7 @@ export default function TabLayout() {
           fontWeight: '600',
         },
         selected: {
-          color: colors.text,
+          color: colors.accent,
           fontSize: 10,
           fontWeight: '600',
         },

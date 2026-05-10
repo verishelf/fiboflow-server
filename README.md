@@ -2,7 +2,9 @@
 
 Mobile app (Expo Router + TypeScript) talks to a **Python FastAPI** backend that runs **MA+RSI**, **Fibonacci retracement**, and **hybrid AI** strategies against **Alpaca**, with **risk scaling**, **paper/live gating**, and optional **Supabase** logging.
 
-**Security:** Keep all Alpaca and Supabase secrets in `server/.env` only (see `server/.env.example`). Never commit `.env`. If keys were shared in chat or elsewhere, **rotate them** in the Alpaca and Supabase dashboards.
+**Security:** Keep all Alpaca and Supabase secrets in `server/.env` only (see `server/.env.example`). Never commit `.env`. If keys were shared in chat or elsewhere, **rotate them** in the Alpaca and Supabase dashboards. For **HTTPS, rate limits, and optional `API_BEARER_TOKEN`**, see [`server/docs/production-hardening.md`](server/docs/production-hardening.md). When the server uses a bearer token, set **`EXPO_PUBLIC_API_BEARER_TOKEN`** in the project root `.env` (see root `.env.example`).
+
+**Live money:** Paper/live parity, IEX vs SIP, kill-switch tuning, scaling rules, and Q-engine cadence are in [`server/docs/paper-live-parity.md`](server/docs/paper-live-parity.md), [`server/docs/risk-kill-switch-trailing.md`](server/docs/risk-kill-switch-trailing.md), [`server/docs/live-scale-rules.md`](server/docs/live-scale-rules.md), and [`server/docs/oos-strategy-culling.md`](server/docs/oos-strategy-culling.md).
 
 ## Backend (`server/`)
 
@@ -32,6 +34,8 @@ Mobile app (Expo Router + TypeScript) talks to a **Python FastAPI** backend that
    **macOS — keep the API always running** (survives closing Terminal; restarts on crash): after `server/.venv` exists, from the repo root run `./scripts/install-macos-api-launchagent.sh`. Logs: `~/Library/Logs/fiboflow-api.log`. Stop: `launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.fiboflow.api.plist`. Only one listener on port 8000 — quit manual `uvicorn` before installing.
 
 Background auto-trading runs when **Auto trading** is ON in the app or via `POST /auto-trade-toggle`.
+
+**Q-engine ML (optional):** Periodically retrain move-regressor / classifier on your `SCAN_ASSETS` and run the packaged backtest. See [`server/docs/qengine-ml-refresh.md`](server/docs/qengine-ml-refresh.md) and `server/scripts/refresh_qengine_ml.sh`.
 
 ## Frontend (Expo)
 
@@ -74,57 +78,26 @@ Background auto-trading runs when **Auto trading** is ON in the app or via `POST
 
 Main UI: **Dashboard** (account + per-strategy performance), **Trades** (filters), **Settings** (auto trade, risk slider, strategies, live/paper with gate info).
 
+## Web dashboard (Next.js)
+
+A browser UI for the same FastAPI backend lives in [`website/`](website/).
+
+1. `cd website && npm install`
+2. Copy `website/env.example` to `website/.env.local` and set `NEXT_PUBLIC_API_URL` (and `NEXT_PUBLIC_API_BEARER_TOKEN` if the server uses `API_BEARER_TOKEN`).
+3. `npm run dev` → open [http://localhost:3000](http://localhost:3000) while `uvicorn` runs on port 8000 (or your LAN URL).
+
 **Symbols:** Default is **`BTC/USD`** (Alpaca crypto, trades ~24/7). Use **`SPY`**, **`AAPL`**, etc. for US stocks. Crypto pairs must include a slash (e.g. `ETH/USD`). The server picks stock vs crypto APIs automatically.
 
----
+**What runs by default** (trading loop vs optional ML/scripts) is summarized in [`server/docs/runtime-and-optional-subsystems.md`](server/docs/runtime-and-optional-subsystems.md).
 
-## Original Expo starter notes
+## Quality checks (local)
 
-This project began as an [Expo](https://expo.dev) app created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+- **TypeScript:** `npm run typecheck` (same as `tsc --noEmit`)
+- **Lint:** `npm run lint`
+- **API tests:** from `server/`, `pip install -r requirements.txt` then `python -m pytest tests/ -q`
 
-### Get started (starter)
+CI runs these on push/PR (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
-1. Install dependencies
+## Expo starter / reset
 
-   ```bash
-   npm install
-   ```
-
-2. Start the app
-
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
-
-```bash
-npm run reset-project
-```
-
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
-
-## Learn more
-
-To learn more about developing your project with Expo, look at the following resources:
-
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+Generic Expo and `create-expo-app` notes, plus the `reset-project` script, live in [`docs/expo-starter.md`](docs/expo-starter.md) so this README stays focused on Fiboflow.

@@ -1,9 +1,12 @@
+import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useFocusEffect } from '@react-navigation/native';
+import * as Haptics from 'expo-haptics';
 import { useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
+    AppState,
     RefreshControl,
     ScrollView,
     StyleSheet,
@@ -12,11 +15,15 @@ import {
     TouchableOpacity,
     useWindowDimensions,
     View,
+    type AppStateStatus,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { ApiErrorPanel } from '@/components/api/ApiErrorPanel';
+import { ApiLoadingLayout } from '@/components/api/ApiLoadingLayout';
 import { DashboardAiChat } from '@/components/trading/DashboardAiChat';
 import { LiveActivityFeed } from '@/components/trading/LiveActivityFeed';
+import { PnlAttributionDonut } from '@/components/trading/PnlAttributionDonut';
 import { PortfolioChart } from '@/components/trading/PortfolioChart';
 import { StockMarquee } from '@/components/trading/StockMarquee';
 import {
@@ -25,29 +32,41 @@ import {
     getApiBaseUrl,
     getPerformance,
     getPerformanceAnalytics,
+    getPerformanceByExitReason,
+    getPerformanceInsights,
     getPortfolioHistory,
     getPositions,
     getSettings,
+    getSlippageSummary,
     getTraderActivity,
     getTraderStatus,
-    setAutoTrade
+    patchSettings,
+    postManualTrade,
+    postScannerExit,
+    setAutoTrade,
 } from '@/lib/api';
-import { useRefreshOnAppActive } from '@/lib/sync-hooks';
+import { formatAppDateFromApiHint, formatAppTime } from '@/lib/appDateTime';
+import { buildEdgeWinnerSettingsPatch } from '@/lib/strategyEdgeDrive';
+import { buildBestStrategyInsight } from '@/lib/strategyProfitPick';
+import { useStaleRequestGuard } from '@/lib/sync-hooks';
 import { useTabScreenBottomPadding } from '@/lib/tab-safe-area';
-import { getUsEquityMarketSummary } from '@/lib/usMarketHours';
 import { useTradingTheme } from '@/lib/theme-context';
-import { TradingRadii, type TradingPalette } from '@/lib/trading-theme';
+import { TradingRadii, TradingSpacing, type TradingPalette } from '@/lib/trading-theme';
 import type {
     AccountInfo,
     AppSettingsResponse,
+    ExitReasonAttributionResponse,
     PerformanceAnalyticsWindowMeta,
+    PerformanceInsightsResponse,
     PerformanceRow,
     PortfolioHistoryResponse,
     PositionRow,
+    SlippageSummaryResponse,
     StrategyAnalyticsRow,
     TraderActivityResponse,
     TraderStatusSnapshot,
 } from '@/lib/types';
+import { getUsEquityMarketSummary } from '@/lib/usMarketHours';
 
 const ANALYTICS_PRESETS = ['all', '30d', '90d'] as const;
 type AnalyticsPreset = (typeof ANALYTICS_PRESETS)[number];
@@ -73,13 +92,16 @@ function fmtMoney(v: string | number | undefined): string {
   return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function formatSignedChange(change: number, pct: number): string {
+function formatSignedChange(change: number, pct: number, showPct: boolean = true): string {
   const money = Math.abs(change).toLocaleString(undefined, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-  const pabs = Math.abs(pct).toFixed(2);
   const sign = change >= 0 ? '+' : '−';
+  if (!showPct) {
+    return `${sign}$${money}`;
+  }
+  const pabs = Math.abs(pct).toFixed(2);
   const ps = pct >= 0 ? '+' : '−';
   return `${sign}$${money} (${ps}${pabs}%)`;
 }
@@ -87,13 +109,16 @@ function formatSignedChange(change: number, pct: number): string {
 function equityDeltaVsFirstPoint(
   ph: PortfolioHistoryResponse | undefined,
   currentEquity: number,
-): { change: number; pct: number; baseline: number } | null {
+): { change: number; pct: number; baseline: number; showPct: boolean } | null {
   if (!ph || ph.status !== 'ok' || ph.equity.length === 0 || !Number.isFinite(currentEquity)) return null;
   const baseline = ph.equity[0];
-  if (!Number.isFinite(baseline) || Math.abs(baseline) < 1e-9) return null;
+  if (!Number.isFinite(baseline)) return null;
+  if (Math.abs(baseline) < 1e-9) {
+    return { change: currentEquity, pct: 0, baseline: 0, showPct: false };
+  }
   const change = currentEquity - baseline;
   const pct = (change / baseline) * 100;
-  return { change, pct, baseline };
+  return { change, pct, baseline, showPct: true };
 }
 
 export default function DashboardScreen() {
@@ -112,17 +137,26 @@ export default function DashboardScreen() {
   const [trader, setTrader] = useState<TraderStatusSnapshot | null>(null);
   const [activity, setActivity] = useState<TraderActivityResponse | null>(null);
   const [perfAnalytics, setPerfAnalytics] = useState<StrategyAnalyticsRow[] | null>(null);
+  const [exitAttribution, setExitAttribution] =
+    useState<ExitReasonAttributionResponse | null>(null);
+  const [slippage, setSlippage] = useState<SlippageSummaryResponse | null>(null);
   const [analyticsMeta, setAnalyticsMeta] = useState<{
     broker_mode: string;
     date: string;
     window?: PerformanceAnalyticsWindowMeta | null;
   } | null>(null);
   const [analyticsPreset, setAnalyticsPreset] = useState<AnalyticsPreset>('all');
+  const [insights, setInsights] = useState<PerformanceInsightsResponse | null>(null);
   const [lastRefresh, setLastRefresh] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoBusy, setAutoBusy] = useState(false);
+  const [edgeApplyBusy, setEdgeApplyBusy] = useState(false);
+  const [sellBusySym, setSellBusySym] = useState<string | null>(null);
+  const [scannerExitBusy, setScannerExitBusy] = useState(false);
+  const [autoSellScannerBusy, setAutoSellScannerBusy] = useState(false);
+  const [advancedAnalyticsOpen, setAdvancedAnalyticsOpen] = useState(false);
   const [chartPeriod, setChartPeriod] = useState<(typeof CHART_PERIODS)[number]>('1D');
   const [portfolio, setPortfolio] = useState<PortfolioHistoryResponse | undefined>(undefined);
   /** Alpaca 1Y (1A) series for “vs start of year chart” when a shorter range is selected. */
@@ -131,8 +165,10 @@ export default function DashboardScreen() {
   const chartWidth = chartInnerWidth(windowWidth);
   /** Space above the native tab bar + home indicator so the last cards aren’t clipped. */
   const scrollBottomPadding = useTabScreenBottomPadding();
+  const staleGuard = useStaleRequestGuard();
 
   const load = useCallback(async () => {
+    const isCurrent = staleGuard();
     setError(null);
     try {
       const emptyPh = {
@@ -155,12 +191,22 @@ export default function DashboardScreen() {
               getPortfolioHistory({ period: '1A' }).catch(() => null),
             ];
 
+      /**
+       * Default view ('all') only needs the most recent slice of the per-strategy table to
+       * render the cards. The bigger payload is reserved for the explicit 30d / 90d windows
+       * where the day filter on the server keeps the response bounded anyway.
+       */
       const analyticsParams =
+        analyticsPreset === 'all'
+          ? { limit: 120 }
+          : { limit: 240, days: analyticsPreset === '30d' ? 30 : 90 };
+
+      const exitAttrParams =
         analyticsPreset === 'all'
           ? { limit: 600 }
           : { limit: 600, days: analyticsPreset === '30d' ? 30 : 90 };
 
-      const [a, p, s, ph, phYear, posRows, act, pa] = await Promise.all([
+      const [a, p, s, ph, phYear, posRows, act, pa, traderSnap, ear, slip, pi] = await Promise.all([
         getAccount(),
         getPerformance(),
         getSettings(),
@@ -169,7 +215,18 @@ export default function DashboardScreen() {
         getPositions().catch(() => [] as PositionRow[]),
         getTraderActivity().catch(() => ({ poll_interval_sec: 30, events: [] })),
         getPerformanceAnalytics(analyticsParams).catch(() => null),
+        getTraderStatus().catch(() => null as TraderStatusSnapshot | null),
+        getPerformanceByExitReason(exitAttrParams).catch(
+          () => null as ExitReasonAttributionResponse | null,
+        ),
+        getSlippageSummary({ days: 7 }).catch(
+          () => null as SlippageSummaryResponse | null,
+        ),
+        getPerformanceInsights({ days: 14, slippage_days: 7 }).catch(
+          () => null as PerformanceInsightsResponse | null,
+        ),
       ]);
+      if (!isCurrent()) return;
       setAccount(a);
       setSettings(s);
       setPositions(Array.isArray(posRows) ? posRows : []);
@@ -177,6 +234,7 @@ export default function DashboardScreen() {
       setPortfolio(ph);
       setPortfolioYear(chartPeriod === '1A' ? ph : phYear ?? undefined);
       setActivity(act);
+      setTrader(traderSnap);
       if (pa && Array.isArray(pa.strategies)) {
         setPerfAnalytics(pa.strategies);
         setAnalyticsMeta({
@@ -188,35 +246,44 @@ export default function DashboardScreen() {
         setPerfAnalytics(null);
         setAnalyticsMeta(null);
       }
-      try {
-        setTrader(await getTraderStatus());
-      } catch {
-        setTrader(null);
-      }
+      setExitAttribution(ear);
+      setSlippage(slip);
+      setInsights(pi);
     } catch (e) {
+      if (!isCurrent()) return;
       setError(e instanceof Error ? e.message : 'Failed to load');
     } finally {
-      setLastRefresh(
-        new Date().toLocaleTimeString(undefined, {
-          hour: 'numeric',
-          minute: '2-digit',
-          second: '2-digit',
-        }),
-      );
+      if (!isCurrent()) return;
+      setLastRefresh(formatAppTime(new Date(), { withSeconds: true }));
       setLoading(false);
       setRefreshing(false);
     }
-  }, [chartPeriod, analyticsPreset]);
+  }, [chartPeriod, analyticsPreset, staleGuard]);
 
+  /**
+   * Heavy dashboard batch (Promise.all of ~9 GETs) — only re-poll while the app is foregrounded
+   * and this tab is focused. The background rate is intentionally slower than the previous 5s:
+   * the cache layer in lib/api.ts serves cross-screen reads so the visible numbers still feel
+   * live without hammering the API every few seconds.
+   */
+  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   useFocusEffect(
     useCallback(() => {
-      load();
-      const id = setInterval(load, 5000);
-      return () => clearInterval(id);
+      void load();
+      const id = setInterval(() => {
+        if (appStateRef.current === 'active') void load();
+      }, 15_000);
+      const sub = AppState.addEventListener('change', (s) => {
+        const wasInactive = appStateRef.current !== 'active';
+        appStateRef.current = s;
+        if (s === 'active' && wasInactive) void load();
+      });
+      return () => {
+        clearInterval(id);
+        sub.remove();
+      };
     }, [load]),
   );
-
-  useRefreshOnAppActive(load);
 
   const usMarket = getUsEquityMarketSummary(new Date());
 
@@ -285,22 +352,183 @@ export default function DashboardScreen() {
     return m;
   }, [perf]);
 
-  /** Alpaca open positions — same account mode as equity (refreshes with pull / 5s interval). */
-  const holdingsLine = useMemo(() => {
-    if (!positions.length) return 'None';
+  const strategyInsight = useMemo(
+    () =>
+      buildBestStrategyInsight({
+        analytics: perfAnalytics,
+        legacyPerf: perf,
+        analyticsPreset,
+      }),
+    [perfAnalytics, perf, analyticsPreset],
+  );
+
+  const applyEdgeWinnerToAutoTrade = useCallback(() => {
+    if (strategyInsight.mode === 'empty') return;
+    const patch = buildEdgeWinnerSettingsPatch(strategyInsight.strategy);
+    if (!patch) {
+      Alert.alert(
+        'Strategy edge',
+        `“${strategyInsight.strategy}” is not mapped to auto-trading toggles yet. Enable it manually under Settings or the strategy panel.`,
+      );
+      return;
+    }
+    Alert.alert(
+      'Enable auto-trading with this strategy only?',
+      `Fiboflow will turn on auto-trading and enable only “${strategyInsight.strategy}”, disabling other classic toggles and routing so the server loop follows this pick. Past PnL does not guarantee future results.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Apply',
+          onPress: () => {
+            setEdgeApplyBusy(true);
+            void (async () => {
+              try {
+                const next = await patchSettings(patch);
+                setSettings(next);
+                await load();
+                void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+              } catch (e) {
+                Alert.alert('Could not apply', formatApiError(e));
+              } finally {
+                setEdgeApplyBusy(false);
+              }
+            })();
+          },
+        },
+      ],
+    );
+  }, [strategyInsight, load]);
+
+  /**
+   * Why this exists: win-rate is computed only from trades whose `pnl` field
+   * is non-null, and `pnl` is written on the SELL/close side. Until at least
+   * one position has actually been closed, every per-strategy card shows
+   * "Win 0%" — which looks like a bug but is really "no closes yet".
+   * This summary makes that obvious before the user starts hunting for one.
+   */
+  const openPositionsCount = useMemo(
+    () =>
+      positions.reduce((acc, row) => {
+        const q = parseFloat(row.qty);
+        return Number.isFinite(q) && Math.abs(q) > 1e-9 ? acc + 1 : acc;
+      }, 0),
+    [positions],
+  );
+  const closedTradesCount = useMemo(() => {
+    if (perfAnalytics && perfAnalytics.length > 0) {
+      return perfAnalytics.reduce(
+        (acc, row) => acc + (row.trades_with_pnl ?? 0),
+        0,
+      );
+    }
+    return perf.reduce((acc, row) => acc + (row.trades_count ?? 0), 0);
+  }, [perfAnalytics, perf]);
+
+  /** Open long positions for manual sells + unrealized P/L from Alpaca. */
+  const openPositionRows = useMemo(() => {
     const rows = positions
       .map((row) => {
         const q = parseFloat(row.qty);
         if (!Number.isFinite(q) || Math.abs(q) < 1e-9) return null;
         const sym = (row.symbol ?? '').trim();
         if (!sym) return null;
-        return { sym, q };
+        const upl = parseFloat(row.unrealized_pl);
+        return {
+          sym,
+          q: Math.abs(q),
+          unrealizedPl: Number.isFinite(upl) ? upl : null as number | null,
+        };
       })
-      .filter((x): x is { sym: string; q: number } => x != null)
+      .filter((x): x is NonNullable<typeof x> => x != null)
       .sort((a, b) => a.sym.localeCompare(b.sym));
-    if (!rows.length) return 'None';
-    return rows.map((r) => `${r.sym} ${r.q}`).join(', ');
+    return rows;
   }, [positions]);
+
+  const requestSellPosition = useCallback(
+    (sym: string, qty: number) => {
+      const modeLabel = account?.paper_or_live ? String(account.paper_or_live).toUpperCase() : '';
+      Alert.alert(
+        `Sell ${sym}?`,
+        `Submit close for ${qty} shares (${modeLabel || 'broker'} mode).`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Sell',
+            style: 'destructive',
+            onPress: () => {
+              setSellBusySym(sym);
+              void (async () => {
+                try {
+                  await postManualTrade({ symbol: sym, side: 'SELL', qty });
+                  await load();
+                  void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                } catch (e) {
+                  Alert.alert('Sell failed', formatApiError(e));
+                } finally {
+                  setSellBusySym(null);
+                }
+              })();
+            },
+          },
+        ],
+      );
+    },
+    [account?.paper_or_live, load],
+  );
+
+  const onToggleAutoSellScanner = useCallback(
+    (enabled: boolean) => {
+      setAutoSellScannerBusy(true);
+      void (async () => {
+        try {
+          const next = await patchSettings({ auto_sell_scanner_signal: enabled });
+          setSettings(next);
+        } catch (e) {
+          Alert.alert('Could not update setting', formatApiError(e));
+        } finally {
+          setAutoSellScannerBusy(false);
+        }
+      })();
+    },
+    [],
+  );
+
+  const requestScannerExitNow = useCallback(() => {
+    Alert.alert(
+      'Run scanner exits?',
+      'Closes positions where the current AI scanner ranks the symbol as SELL (same logic as auto-close).',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Run',
+          onPress: () => {
+            setScannerExitBusy(true);
+            void (async () => {
+              try {
+                const res = await postScannerExit();
+                await load();
+                const parts = [
+                  res.failed?.length ? `Failed: ${res.failed.join('; ')}` : null,
+                  res.closed?.length ? `Closed: ${res.closed.join(', ')}` : null,
+                  res.skipped?.length ? `Skipped (${res.skipped.length})` : null,
+                ].filter(Boolean);
+                if (res.failed?.length) {
+                  void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+                } else {
+                  void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                }
+                Alert.alert('Scanner exit', parts.join('\n') || 'No actions.');
+              } catch (e) {
+                Alert.alert('Scanner exit failed', formatApiError(e));
+              } finally {
+                setScannerExitBusy(false);
+              }
+            })();
+          },
+        },
+      ],
+    );
+  }, [load]);
 
   function Row({ label, value }: { label: string; value: string }) {
     return (
@@ -323,14 +551,22 @@ export default function DashboardScreen() {
   }
 
   if (loading && !account) {
+    return <ApiLoadingLayout message="Connecting…" showApiUrl edges={['top']} />;
+  }
+
+  if (!account && error) {
     return (
-      <SafeAreaView style={styles.safe}>
-        <View style={styles.center}>
-          <ActivityIndicator color={colors.inverseBg} />
-          <Text style={styles.muted}>Connecting…</Text>
-          <Text style={styles.hint}>{getApiBaseUrl()}</Text>
-        </View>
-      </SafeAreaView>
+      <ApiErrorPanel
+        userMessage="We couldn’t load the dashboard. Check your network and that the server is running."
+        technicalDetail={error}
+        onRetry={() => {
+          setLoading(true);
+          void load();
+        }}
+        apiBaseUrl={getApiBaseUrl()}
+        showPhysicalDeviceHelp
+        edges={['top']}
+      />
     );
   }
 
@@ -349,7 +585,23 @@ export default function DashboardScreen() {
         <View style={styles.titleRow}>
           <View style={styles.titleBlock}>
             <Text style={styles.title}>Fiboflow</Text>
-            <Text style={styles.subtitle}>Trading</Text>
+            <View style={styles.subtitleRow}>
+              <Text style={styles.subtitle}>Trading</Text>
+              {account?.paper_or_live != null && String(account.paper_or_live) !== '' ? (
+                <View
+                  style={[
+                    styles.envPill,
+                    String(account.paper_or_live) === 'live' ? styles.envPillLive : styles.envPillPaper,
+                  ]}
+                  accessibilityLabel={
+                    String(account.paper_or_live) === 'live' ? 'Live account' : 'Paper account'
+                  }>
+                  <Text style={styles.envPillText}>
+                    {String(account.paper_or_live) === 'live' ? 'LIVE' : 'PAPER'}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
             {lastRefresh ? <Text style={styles.dataFresh}>Updated {lastRefresh}</Text> : null}
           </View>
           <View style={styles.headerActions}>
@@ -412,6 +664,9 @@ export default function DashboardScreen() {
                   const next = await setAutoTrade({ enabled: v });
                   setSettings(next);
                   await load();
+                  if (v) {
+                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                  }
                 } catch (e) {
                   Alert.alert('Auto-trading', formatApiError(e));
                 } finally {
@@ -421,6 +676,8 @@ export default function DashboardScreen() {
               trackColor={autoSwitchTrack}
               thumbColor={colors.bg}
               ios_backgroundColor={colors.border}
+              accessibilityLabel="Auto trading"
+              accessibilityHint="When on, the server can place trades according to your settings"
             />
           </View>
         </View>
@@ -433,7 +690,8 @@ export default function DashboardScreen() {
                 styles.dailyChange,
                 { color: periodChange.change >= 0 ? colors.profit : colors.loss },
               ]}>
-              {CHART_PNL_LABEL[chartPeriod]} {formatSignedChange(periodChange.change, periodChange.pct)}
+              {CHART_PNL_LABEL[chartPeriod]}{' '}
+              {formatSignedChange(periodChange.change, periodChange.pct, periodChange.showPct)}
             </Text>
           ) : portfolio?.status === 'error' && account?.status !== 'disconnected' && account?.status !== 'error' ? (
             <Text style={styles.dailyMuted}>
@@ -454,7 +712,7 @@ export default function DashboardScreen() {
                     styles.value,
                     { color: periodChange.change >= 0 ? colors.profit : colors.loss },
                   ]}>
-                  {formatSignedChange(periodChange.change, periodChange.pct)}
+                  {formatSignedChange(periodChange.change, periodChange.pct, periodChange.showPct)}
                 </Text>
               </View>
             </View>
@@ -470,7 +728,7 @@ export default function DashboardScreen() {
                     styles.value,
                     { color: yearChange.change >= 0 ? colors.profit : colors.loss },
                   ]}>
-                  {formatSignedChange(yearChange.change, yearChange.pct)}
+                  {formatSignedChange(yearChange.change, yearChange.pct, yearChange.showPct)}
                 </Text>
               </View>
             </View>
@@ -485,7 +743,10 @@ export default function DashboardScreen() {
                 key={per}
                 activeOpacity={0.85}
                 style={[styles.periodChip, chartPeriod === per && styles.periodChipOn]}
-                onPress={() => setChartPeriod(per)}>
+                onPress={() => setChartPeriod(per)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: chartPeriod === per }}
+                accessibilityLabel={`Chart range ${per === '1A' ? '1 year' : per}`}>
                 <Text style={[styles.periodChipText, chartPeriod === per && styles.periodChipTextOn]}>
                   {per === '1A' ? '1Y' : per}
                 </Text>
@@ -493,7 +754,7 @@ export default function DashboardScreen() {
             ))}
           </View>
           {portfolio === undefined ? (
-            <ActivityIndicator color={colors.inverseBg} style={{ marginVertical: 16 }} />
+            <ActivityIndicator size="large" color={colors.inverseBg} style={{ marginVertical: 16 }} />
           ) : portfolio.status !== 'ok' ? (
             <Text style={styles.chartErr}>
               {portfolio.detail ?? 'Could not load portfolio history.'}
@@ -511,10 +772,104 @@ export default function DashboardScreen() {
         </View>
 
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>Live background</Text>
-          <Text style={styles.liveBgSub}>
-            Server trading loop — same rhythm as your poll interval in server config.
+          <Text style={styles.cardTitle}>Strategy edge</Text>
+          <Text style={styles.strategyPickSub}>
+            Picks the best strategy for realized profit using the same closed-trade stats as the
+            performance graphs (win-rate bars, totals, profit factor).
           </Text>
+          <View style={styles.analyticsChipRow}>
+            {ANALYTICS_PRESETS.map((key) => (
+              <TouchableOpacity
+                key={`strat-${key}`}
+                activeOpacity={0.85}
+                style={[styles.analyticsChip, analyticsPreset === key && styles.analyticsChipOn]}
+                onPress={() => setAnalyticsPreset(key)}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  key === 'all'
+                    ? 'Strategy ranking all history'
+                    : key === '30d'
+                      ? 'Strategy ranking last 30 days'
+                      : 'Strategy ranking last 90 days'
+                }>
+                <Text
+                  style={[styles.analyticsChipText, analyticsPreset === key && styles.analyticsChipTextOn]}>
+                  {key === 'all' ? 'All' : key === '30d' ? '30d' : '90d'}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          {strategyInsight.mode === 'empty' ? (
+            <Text style={styles.strategyPickEmpty}>{strategyInsight.message}</Text>
+          ) : (
+            <>
+              <Text
+                style={[
+                  styles.strategyPickWinner,
+                  strategyInsight.mode === 'analytics' && strategyInsight.totalPnl > 0
+                    ? { color: colors.profit }
+                    : strategyInsight.mode === 'analytics' && strategyInsight.totalPnl < 0
+                      ? { color: colors.loss }
+                      : null,
+                ]}>
+                {strategyInsight.strategy}
+              </Text>
+              <Text style={styles.strategyPickMetrics}>
+                {strategyInsight.mode === 'analytics'
+                  ? `Total PnL $${fmtMoney(strategyInsight.totalPnl)} · Win ${(
+                      strategyInsight.winRate * 100
+                    ).toFixed(0)}% · PF ${
+                      strategyInsight.profitFactor != null ? strategyInsight.profitFactor.toFixed(2) : '—'
+                    } · ${strategyInsight.tradesWithPnl} closes · avg/trade $${fmtMoney(
+                      strategyInsight.avgPnlPerTrade,
+                    )}`
+                  : `Total PnL $${fmtMoney(strategyInsight.totalPnl)} · Win ${(
+                      strategyInsight.winRate * 100
+                    ).toFixed(0)}% · n=${strategyInsight.tradesCount} · DD ${(
+                      strategyInsight.drawdown * 100
+                    ).toFixed(1)}% (recent snapshot)`}
+              </Text>
+              <Text style={styles.strategyPickWindow}>
+                Window: {strategyInsight.windowLabel}
+                {strategyInsight.mode === 'analytics'
+                  ? ' · Ranked by total realized PnL, then profit factor, then win rate.'
+                  : ''}
+              </Text>
+              {strategyInsight.caveat ? (
+                <Text style={styles.strategyPickCaveat}>{strategyInsight.caveat}</Text>
+              ) : null}
+              <TouchableOpacity
+                style={[styles.strategyPickApplyBtn, edgeApplyBusy ? styles.strategyPickApplyBtnBusy : null]}
+                disabled={edgeApplyBusy}
+                onPress={applyEdgeWinnerToAutoTrade}
+                activeOpacity={0.88}
+                accessibilityRole="button"
+                accessibilityLabel="Apply strategy edge pick and enable auto trading"
+                accessibilityHint="Enables only the top ranked strategy and turns on auto trading after confirmation">
+                <Text style={styles.strategyPickApplyText}>
+                  {edgeApplyBusy ? 'Applying…' : 'Apply pick & enable auto-trading'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setAdvancedAnalyticsOpen(true)}
+                activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityLabel="Open advanced analytics to see performance graphs">
+                <Text style={styles.strategyPickLink}>View performance graphs</Text>
+              </TouchableOpacity>
+            </>
+          )}
+        </View>
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Live background</Text>
+          {settings?.runtime_subsystems ? (
+            <Text style={styles.liveSubsystemLine}>
+              Runtime: ML {settings.runtime_subsystems.ml_enabled ? 'on' : 'off'} · Q-engine{' '}
+              {settings.runtime_subsystems.qengine_enabled ? 'on' : 'off'} · Bandit{' '}
+              {settings.runtime_subsystems.bandit_enabled ? 'on' : 'off'}
+            </Text>
+          ) : null}
           {Object.keys(trader ?? {}).length > 0 ? (
             <>
               <Row
@@ -554,6 +909,25 @@ export default function DashboardScreen() {
           )}
         </View>
 
+        {insights ? (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Trading insights</Text>
+            <Text style={styles.liveBgSub}>
+              Regime {String(insights.regime.regime)} on{' '}
+              {String(insights.regime.symbol ?? '')} · {insights.broker_mode}
+            </Text>
+            <Text style={styles.liveBgSub}>
+              Parity {insights.paper_live_parity.all_checks_pass ? 'passing' : 'needs attention'} · feed{' '}
+              {insights.paper_live_parity.alpaca_stock_feed}
+            </Text>
+            <Text style={styles.liveBgSub}>
+              Execution (bundle): {insights.slippage.trades_with_fill} fills · avg{' '}
+              {insights.slippage.avg_slippage_bps > 0 ? '+' : ''}
+              {insights.slippage.avg_slippage_bps.toFixed(1)} bps
+            </Text>
+          </View>
+        ) : null}
+
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Account</Text>
           <Row label="Equity" value={`$${fmtMoney(account?.equity)}`} />
@@ -561,11 +935,105 @@ export default function DashboardScreen() {
           <Row label="Buying power" value={`$${fmtMoney(account?.buying_power)}`} />
           <Row label="Broker" value={brokerDataLabel || '—'} />
           <Row label="Live toggle" value={settingsModeLabel || '—'} />
-          <RowMultiline label="Holdings" value={holdingsLine} />
+          <View style={styles.holdingsBlock}>
+            <Text style={styles.holdingsSectionLabel}>Holdings</Text>
+            {openPositionRows.length === 0 ? (
+              <Text style={styles.holdingsEmpty}>None</Text>
+            ) : (
+              openPositionRows.map(({ sym, q, unrealizedPl }) => (
+                <View key={sym} style={styles.positionRow}>
+                  <View style={styles.positionMeta}>
+                    <Text style={styles.positionSym}>{sym}</Text>
+                    <Text style={styles.positionQty}>Qty {q}</Text>
+                    {unrealizedPl != null ? (
+                      <Text
+                        style={[
+                          styles.positionUpl,
+                          unrealizedPl >= 0 ? styles.slippageGood : styles.slippageBad,
+                        ]}>
+                        U/P ${fmtMoney(unrealizedPl)}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <TouchableOpacity
+                    style={[styles.sellChip, sellBusySym !== null ? styles.sellChipBusy : null]}
+                    disabled={sellBusySym !== null}
+                    onPress={() => requestSellPosition(sym, q)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Sell ${sym}`}>
+                    <Text style={styles.sellChipText}>
+                      {sellBusySym === sym ? '…' : 'Sell'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              ))
+            )}
+          </View>
+          <View style={styles.scannerExitToggleRow}>
+            <View style={styles.scannerExitToggleTextCol}>
+              <Text style={styles.scannerExitToggleTitle}>Auto-close on scanner SELL</Text>
+              <Text style={styles.scannerExitToggleHint}>
+                Runs each loop while auto-trading is on.
+              </Text>
+            </View>
+            <Switch
+              trackColor={autoSwitchTrack}
+              thumbColor={colors.surface}
+              value={settings?.auto_sell_scanner_signal === true}
+              disabled={autoSellScannerBusy || !settings}
+              onValueChange={onToggleAutoSellScanner}
+              accessibilityLabel="Auto-close long positions when scanner signals sell"
+            />
+          </View>
+          <TouchableOpacity
+            style={[styles.scannerExitBtn, scannerExitBusy ? styles.scannerExitBtnBusy : null]}
+            disabled={scannerExitBusy}
+            onPress={requestScannerExitNow}
+            accessibilityRole="button"
+            accessibilityLabel="Run scanner exits now">
+            <Text style={styles.scannerExitBtnText}>
+              {scannerExitBusy ? 'Running…' : 'Run scanner exits now'}
+            </Text>
+          </TouchableOpacity>
           <Row label="Default symbol" value={settings?.default_symbol ?? '—'} />
         </View>
 
+        <View style={styles.advancedBlock}>
+          <TouchableOpacity
+            style={styles.advancedHeaderBtn}
+            onPress={() => setAdvancedAnalyticsOpen((o) => !o)}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityState={{ expanded: advancedAnalyticsOpen }}
+            accessibilityLabel={
+              advancedAnalyticsOpen ? 'Hide advanced analytics' : 'Show advanced analytics'
+            }
+            accessibilityHint="Win rates, exit attribution, slippage, and per-strategy detail">
+            <View style={styles.advancedHeaderTextCol}>
+              <Text style={styles.advancedHeaderTitle}>Advanced analytics</Text>
+              <Text style={styles.advancedHeaderSub}>
+                Win rates, attribution, slippage, per-strategy detail
+              </Text>
+            </View>
+            <View style={styles.advancedHeaderIconWrap} accessibilityElementsHidden>
+              <MaterialIcons
+                name={advancedAnalyticsOpen ? 'expand-less' : 'expand-more'}
+                size={28}
+                color={colors.muted}
+              />
+            </View>
+          </TouchableOpacity>
+        </View>
+
+        {advancedAnalyticsOpen ? (
+          <>
         <Text style={styles.section}>Performance by strategy</Text>
+        <Text style={styles.sectionHint}>
+          Open positions: {openPositionsCount} · Closed trades: {closedTradesCount}
+          {closedTradesCount === 0
+            ? ' · Win rate stays 0% until a SELL or trailing/time-stop closes a position.'
+            : ''}
+        </Text>
         <View style={styles.analyticsChipRow}>
           {ANALYTICS_PRESETS.map((key) => (
             <TouchableOpacity
@@ -588,9 +1056,49 @@ export default function DashboardScreen() {
           <Text style={styles.sectionHint}>
             {analyticsMeta.broker_mode.toUpperCase()} · win/loss and averages from trades with PnL
             {analyticsMeta.window?.start
-              ? ` · ${analyticsMeta.window.start.slice(0, 10)} → ${(analyticsMeta.window.end ?? '').slice(0, 10)}`
+              ? ` · ${formatAppDateFromApiHint(analyticsMeta.window.start)} → ${formatAppDateFromApiHint(
+                  (analyticsMeta.window.end ?? '').trim() || analyticsMeta.window.start,
+                )}`
               : ''}
           </Text>
+        ) : null}
+        <PnlAttributionDonut data={exitAttribution} />
+        {slippage && slippage.trades_with_fill > 0 ? (
+          <View style={styles.slippageStrip}>
+            <View style={styles.slippageHeaderRow}>
+              <Text style={styles.slippageTitle}>Execution quality · 7d</Text>
+              <Text
+                style={[
+                  styles.slippageMain,
+                  slippage.avg_slippage_bps <= 0 ? styles.slippageGood : styles.slippageBad,
+                ]}>
+                {slippage.avg_slippage_bps > 0 ? '+' : ''}
+                {slippage.avg_slippage_bps.toFixed(1)} bps avg
+              </Text>
+            </View>
+            <Text style={styles.slippageSub}>
+              {slippage.trades_with_fill} fills · median{' '}
+              {slippage.median_slippage_bps > 0 ? '+' : ''}
+              {slippage.median_slippage_bps.toFixed(1)} bps
+            </Text>
+            {slippage.by_execution_path.length > 0 ? (
+              <View style={styles.slippagePathRow}>
+                {slippage.by_execution_path.slice(0, 3).map((row) => (
+                  <View key={row.execution_path} style={styles.slippagePathChip}>
+                    <Text style={styles.slippagePathLabel}>{row.execution_path}</Text>
+                    <Text
+                      style={[
+                        styles.slippagePathValue,
+                        row.avg_slippage_bps <= 0 ? styles.slippageGood : styles.slippageBad,
+                      ]}>
+                      {row.avg_slippage_bps > 0 ? '+' : ''}
+                      {row.avg_slippage_bps.toFixed(1)} bps · {row.trades}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </View>
         ) : null}
         <ScrollView
           horizontal
@@ -612,7 +1120,14 @@ export default function DashboardScreen() {
                         .join(' · ')
                     : 'No regime tags on trades';
                 return (
-                  <View key={row.strategy} style={styles.perfCardWide}>
+                  <View
+                    key={row.strategy}
+                    style={[
+                      styles.perfCardWide,
+                      strategyInsight.mode !== 'empty' && strategyInsight.strategy === row.strategy
+                        ? styles.perfCardBestPick
+                        : null,
+                    ]}>
                     <Text style={styles.strat}>{row.strategy}</Text>
                     <View style={styles.perfWinBarTrack}>
                       <View
@@ -651,7 +1166,14 @@ export default function DashboardScreen() {
                 );
               })
             : perf.map((row) => (
-                <View key={row.strategy} style={styles.perfCard}>
+                <View
+                  key={row.strategy}
+                  style={[
+                    styles.perfCard,
+                    strategyInsight.mode !== 'empty' && strategyInsight.strategy === row.strategy
+                      ? styles.perfCardBestPick
+                      : null,
+                  ]}>
                   <Text style={styles.strat}>{row.strategy}</Text>
                   <Text style={styles.stratMeta}>
                     Win {(row.win_rate * 100).toFixed(0)}% · DD {(row.drawdown * 100).toFixed(1)}% · PnL{' '}
@@ -660,6 +1182,8 @@ export default function DashboardScreen() {
                 </View>
               ))}
         </ScrollView>
+          </>
+        ) : null}
         </ScrollView>
         <DashboardAiChat openaiConfigured={!!settings?.ai_learning?.openai_configured} />
     </SafeAreaView>
@@ -671,6 +1195,15 @@ function createDashboardStyles(c: TradingPalette) {
   safe: { flex: 1, backgroundColor: c.bg },
   content: { paddingHorizontal: 20, paddingTop: 8 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8 },
+  connFailWrap: { paddingHorizontal: 24 },
+  connFailErr: { color: c.textSecondary, fontSize: 14, textAlign: 'center' },
+  connFailTip: {
+    color: c.mutedLight,
+    fontSize: 12,
+    textAlign: 'center',
+    lineHeight: 18,
+    marginTop: 4,
+  },
   muted: { color: c.muted, marginTop: 8, fontSize: 15 },
   hint: { color: c.mutedLight, fontSize: 12 },
   title: {
@@ -686,6 +1219,22 @@ function createDashboardStyles(c: TradingPalette) {
     fontSize: 17,
     fontWeight: '500',
   },
+  subtitleRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginTop: 2 },
+  envPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: TradingRadii.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  envPillPaper: {
+    backgroundColor: c.surface2,
+    borderColor: c.border,
+  },
+  envPillLive: {
+    backgroundColor: c.surface2,
+    borderColor: c.warning,
+  },
+  envPillText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.6, color: c.text },
   titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -737,6 +1286,23 @@ function createDashboardStyles(c: TradingPalette) {
     fontWeight: '800',
   },
   err: { color: c.textSecondary, marginBottom: 10, fontSize: 14 },
+  advancedBlock: { marginTop: 4, marginBottom: 8 },
+  advancedHeaderBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 14,
+    paddingHorizontal: 4,
+    minHeight: TradingSpacing.minTouch,
+    backgroundColor: c.surface2,
+    borderRadius: TradingRadii.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.border,
+  },
+  advancedHeaderTextCol: { flex: 1, minWidth: 0, paddingRight: 12 },
+  advancedHeaderTitle: { color: c.text, fontSize: 16, fontWeight: '700' },
+  advancedHeaderSub: { color: c.muted, fontSize: 13, marginTop: 4, lineHeight: 18 },
+  advancedHeaderIconWrap: { width: TradingSpacing.minTouch, height: TradingSpacing.minTouch, alignItems: 'center', justifyContent: 'center' },
   marketHoursBar: {
     flexDirection: 'row',
     alignItems: 'flex-start',
@@ -832,12 +1398,80 @@ function createDashboardStyles(c: TradingPalette) {
     textTransform: 'uppercase',
     marginBottom: 8,
   },
+  strategyPickSub: {
+    color: c.mutedLight,
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: -4,
+    marginBottom: 10,
+  },
+  strategyPickWinner: {
+    color: c.text,
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+    marginBottom: 6,
+  },
+  strategyPickMetrics: {
+    color: c.muted,
+    fontSize: 14,
+    fontWeight: '500',
+    lineHeight: 20,
+    fontVariant: ['tabular-nums'],
+  },
+  strategyPickWindow: {
+    color: c.mutedLight,
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 10,
+  },
+  strategyPickCaveat: {
+    color: c.mutedLight,
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 10,
+    fontStyle: 'italic',
+  },
+  strategyPickEmpty: {
+    color: c.muted,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  strategyPickLink: {
+    color: c.inverseBg,
+    fontSize: 14,
+    fontWeight: '600',
+    marginTop: 14,
+  },
+  strategyPickApplyBtn: {
+    marginTop: 16,
+    backgroundColor: c.inverseBg,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: TradingRadii.card,
+    alignItems: 'center',
+  },
+  strategyPickApplyBtnBusy: {
+    opacity: 0.65,
+  },
+  strategyPickApplyText: {
+    color: c.inverseText,
+    fontSize: 15,
+    fontWeight: '700',
+  },
   liveBgSub: {
     color: c.muted,
     fontSize: 12,
     lineHeight: 17,
     marginTop: -4,
     marginBottom: 12,
+  },
+  liveSubsystemLine: {
+    color: c.muted,
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: -8,
+    marginBottom: 10,
   },
   liveFeedWrap: {
     marginTop: 8,
@@ -959,6 +1593,110 @@ function createDashboardStyles(c: TradingPalette) {
     marginBottom: 4,
     gap: 8,
   },
+  holdingsBlock: {
+    marginTop: 10,
+    marginBottom: 8,
+    gap: 10,
+  },
+  holdingsSectionLabel: {
+    color: c.muted,
+    fontSize: 15,
+    flexShrink: 0,
+    maxWidth: '100%',
+  },
+  holdingsEmpty: {
+    color: c.textSecondary,
+    fontSize: 14,
+    lineHeight: 21,
+  },
+  positionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingVertical: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: c.border,
+  },
+  positionMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  positionSym: {
+    color: c.text,
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  positionQty: {
+    color: c.muted,
+    fontSize: 13,
+    fontVariant: ['tabular-nums'],
+  },
+  positionUpl: {
+    fontSize: 13,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  sellChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: TradingRadii.pill,
+    backgroundColor: c.loss,
+    minWidth: 72,
+    alignItems: 'center',
+  },
+  sellChipBusy: {
+    opacity: 0.55,
+  },
+  sellChipText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  scannerExitToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginTop: 8,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: c.border,
+  },
+  scannerExitToggleTextCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 4,
+  },
+  scannerExitToggleTitle: {
+    color: c.text,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  scannerExitToggleHint: {
+    color: c.mutedLight,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  scannerExitBtn: {
+    marginTop: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: TradingRadii.card,
+    backgroundColor: c.surface2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.border,
+    alignItems: 'center',
+  },
+  scannerExitBtnBusy: {
+    opacity: 0.65,
+  },
+  scannerExitBtnText: {
+    color: c.text,
+    fontSize: 15,
+    fontWeight: '700',
+  },
   valueMultiline: {
     color: c.text,
     fontSize: 14,
@@ -994,6 +1732,66 @@ function createDashboardStyles(c: TradingPalette) {
     marginTop: -4,
     marginBottom: 10,
   },
+  slippageStrip: {
+    marginTop: 12,
+    marginBottom: 12,
+    padding: 14,
+    borderRadius: TradingRadii.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.border,
+    backgroundColor: c.surface,
+    gap: 6,
+  },
+  slippageHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  slippageTitle: {
+    color: c.mutedLight,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+    textTransform: 'uppercase',
+  },
+  slippageMain: {
+    fontSize: 14,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  slippageSub: {
+    color: c.mutedLight,
+    fontSize: 12,
+  },
+  slippagePathRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 4,
+  },
+  slippagePathChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: TradingRadii.pill,
+    backgroundColor: c.surface2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.border,
+  },
+  slippagePathLabel: {
+    color: c.muted,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  slippagePathValue: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  slippageGood: { color: c.profit },
+  slippageBad: { color: c.loss },
   perfCarouselOuter: {
     marginBottom: 8,
     marginHorizontal: -20,
@@ -1021,6 +1819,10 @@ function createDashboardStyles(c: TradingPalette) {
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: c.border,
     flexGrow: 0,
+  },
+  perfCardBestPick: {
+    borderColor: c.profit,
+    borderWidth: 2,
   },
   perfWinBarTrack: {
     flexDirection: 'row',
